@@ -67,7 +67,7 @@ def decode_glyph_text(text: str, font: str) -> str:
     remapped one character to one through ``TEX_CM_MATH_SYMBOLS_BUG_MAP``,
     whether or not the font carries a ToUnicode. Other fonts pass unchanged.
     This is pdf-inspector's ``remap_texcm_math_symbols``
-    ([decision](docs/decisions.md#port-pdf-inspectors-texcmmathssymbols-remap)).
+    (docs/decisions.md, "Port pdf-inspector's TeXCMMathsSymbols remap").
     """
     if not _is_texcm_font(font):
         return text
