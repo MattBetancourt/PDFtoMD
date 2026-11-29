@@ -7,10 +7,16 @@ import json
 import sys
 from pathlib import Path
 
+from pdftomd.artefacts import (
+    discard_new_artefacts_on_error,
+    publish_output,
+    use_artefact_journal,
+)
 from pdftomd.core import extract_text_from_pdf
 from pdftomd.markers import (
     EMPTY_OCR_MARKER,
     LOW_CONFIDENCE_MARKER_PREFIX,
+    has_marker_line,
     strip_extraction_summary,
 )
 from pdftomd.metadata import get_pdf_metadata
@@ -20,9 +26,10 @@ from pdftomd.rendering import (
     render_page_images,
     write_contact_sheets,
 )
+from pdftomd.stderr_warnings import cli_diagnostics_to_stderr, utf8_lf_stream
 from pdftomd.table_format import write_extracted_tables
 from pdftomd.tables import extract_tables_from_pdf, extract_text_and_tables
-from pdftomd.types import ExtractionOptions
+from pdftomd.types import ExtractionOptions, require_positive_int_dpi
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -161,7 +168,7 @@ Examples:
         type=int,
         default=OCR_DPI,
         metavar="N",
-        help="Resolution in dots per inch for OCR page rasterization (default: 300). Must be positive.",
+        help="Resolution in dots per inch for OCR page rasterization (default: 300). Must be a positive integer.",
     )
     parser.add_argument(
         "--images-output",
@@ -252,13 +259,37 @@ def _write_tables(
 def main(argv: list[str] | None = None) -> int:
     """Entry point: parse arguments and dispatch to the appropriate extraction workflow.
 
+    Standard output, standard error and ``-o`` files are UTF-8 with LF line
+    endings on every platform. Argument rejections (and ``--help``) are
+    returned as the status ``argparse`` would exit with, never raised.
+
     Args:
         argv: Command-line arguments to parse. If None, defaults to sys.argv[1:].
 
     Returns:
         Exit status code (0 for success, non-zero integer on failure).
     """
-    args = parse_args(argv if argv is not None else sys.argv[1:])
+    # PyMuPDF can bind its default message stream at import time.
+    with (
+        cli_diagnostics_to_stderr(),
+        utf8_lf_stream("stdout"),
+        use_artefact_journal(None),
+    ):
+        return _run(argv if argv is not None else sys.argv[1:])
+
+
+def _run(argv: list[str]) -> int:
+    """Parse ``argv`` and run the requested workflow; see :func:`main`."""
+    try:
+        args = parse_args(argv)
+    except SystemExit as exit_request:
+        code = exit_request.code
+        if code is None:
+            return 0
+        if isinstance(code, int):
+            return code
+        print(code, file=sys.stderr)
+        return 1
     pdf_path = args.pdf.expanduser()
 
     if not pdf_path.exists():
@@ -270,8 +301,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         for option, dpi in (("--dpi", args.dpi), ("--ocr-dpi", args.ocr_dpi)):
-            if dpi <= 0:
-                raise ValueError(f"{option} must be a positive integer")
+            require_positive_int_dpi(dpi, option)
         output_file = args.output.expanduser() if args.output else None
         if output_file is not None:
             same_source = output_file.resolve() == pdf_path.resolve()
@@ -322,15 +352,39 @@ def main(argv: list[str] | None = None) -> int:
                 print("No pages rendered.")
             return 0
 
-        if args.tables_output and not args.output:
+        return _extract_and_write(args, pdf_path, output_file)
+    except Exception as exc:
+        print(f"Error extracting PDF text: {exc}", file=sys.stderr)
+        return 1
+
+
+def _extract_and_write(
+    args: argparse.Namespace, pdf_path: Path, output_file: Path | None
+) -> int:
+    """Extract Markdown and tables, write the requested outputs and return the status.
+
+    If this raises, nothing the run created is left behind: not the images, OCR
+    page images, tables directory or ``-o`` file it wrote. The Markdown is built
+    in full before ``output_file`` is touched, so a failing run never truncates
+    an existing one.
+    """
+    images_output = args.images_output.expanduser() if args.images_output else None
+    tables_output = args.tables_output.expanduser() if args.tables_output else None
+    with discard_new_artefacts_on_error(
+        independent=True,
+        images_output=images_output,
+        output_file=output_file,
+        tables_output=tables_output,
+        contact_sheet=(args.contact_sheet.expanduser() if args.contact_sheet else None),
+    ):
+        if tables_output is not None and not args.output:
             # Tables only: no Markdown is produced, so analyze the pages once here.
             _write_tables(
                 extract_tables_from_pdf(pdf_path, pages=args.pages),
-                args.tables_output.expanduser(),
+                tables_output,
                 pdf_path,
             )
             return 0
-        images_output = args.images_output.expanduser() if args.images_output else None
         workers = getattr(args, "workers", None)
 
         options = ExtractionOptions(
@@ -349,10 +403,10 @@ def main(argv: list[str] | None = None) -> int:
             # drop it from the written Markdown unless --include-summary.
             include_summary=True,
         )
-        if args.tables_output:
+        if tables_output is not None:
             # Markdown and tables together: one page analysis feeds both (INV-23).
             text, tables = extract_text_and_tables(pdf_path, options)
-            _write_tables(tables, args.tables_output.expanduser(), pdf_path)
+            _write_tables(tables, tables_output, pdf_path)
         else:
             text = extract_text_from_pdf(pdf_path, options=options)
 
@@ -363,14 +417,16 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
 
-        if LOW_CONFIDENCE_MARKER_PREFIX in text or EMPTY_OCR_MARKER in text:
+        if has_marker_line(text, LOW_CONFIDENCE_MARKER_PREFIX) or has_marker_line(
+            text, EMPTY_OCR_MARKER
+        ):
             print(
                 "Warning: Low confidence or empty OCR result detected on one or more pages. "
                 "Visually verify rendered fallback images before relying on numeric/tabular data.",
                 file=sys.stderr,
             )
 
-        if "<!-- extraction-warning:" in text:
+        if has_marker_line(text, "<!-- extraction-warning:"):
             print(
                 "Warning: Extraction warnings detected on one or more pages. "
                 "Visually verify rendered page images (--render-pages) before relying on extracted text or equations. "
@@ -381,13 +437,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.include_summary:
             text = strip_extraction_summary(text)
 
-        if output_file is not None:
-            output_file.parent.mkdir(parents=True, exist_ok=True)
-            output_file.write_text(text, encoding="utf-8")
-            print(f"Wrote {output_file}")
-        else:
-            print(text, end="")
-
+        sheet_paths: list[Path] = []
         if args.contact_sheet and not images_output:
             print(
                 "Warning: --contact-sheet requires --images-output; skipping contact sheet.",
@@ -401,6 +451,17 @@ def main(argv: list[str] | None = None) -> int:
                 max_per_sheet=args.contact_sheet_max,
                 pdf_path=pdf_path,
             )
+
+        if output_file is not None:
+            with publish_output(
+                output_file, follow_symlinks=True, preserve_mode=True
+            ) as temporary:
+                temporary.write_text(text, encoding="utf-8", newline="\n")
+            print(f"Wrote {output_file}")
+        else:
+            print(text, end="")
+
+        if args.contact_sheet and images_output:
             if sheet_paths:
                 for sheet_path in sheet_paths:
                     print(f"Wrote {sheet_path}")
@@ -408,9 +469,6 @@ def main(argv: list[str] | None = None) -> int:
                 print("No images found for contact sheet.")
 
         return 0
-    except Exception as exc:
-        print(f"Error extracting PDF text: {exc}", file=sys.stderr)
-        return 1
 
 
 if __name__ == "__main__":

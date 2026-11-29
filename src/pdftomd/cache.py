@@ -61,6 +61,8 @@ _CACHE_LEGACY_MAX_AGE_SECONDS: int = 7 * 24 * 3600
 # ``digest_size=32`` hex digests, i.e. exactly 64 hex chars.
 _TMP_ENTRY_RE: re.Pattern[str] = re.compile(r"^[0-9a-f]{64}_.*\.tmp$")
 _LEGACY_ENTRY_RE: re.Pattern[str] = re.compile(r"^[0-9a-f]{64}\.md$")
+# Namespaced entries are ``pdftomd-<key>.md``; only that exact shape is pruned.
+_ENTRY_RE: re.Pattern[str] = re.compile(r"^pdftomd-[0-9a-f]{64}\.md$")
 
 
 # Options that do not change the cached text. ``include_summary`` is applied
@@ -455,8 +457,9 @@ class ResultCache:
 
         Sorts by the metadata timestamp (falling back to file mtime) and
         removes the oldest ``pdftomd-<key>.md`` and ``pdftomd-<key>.meta`` pairs.
-        Only namespaced ``pdftomd-*.md`` files are considered, so unrelated
-        user ``.md`` files sharing the directory are never deleted.
+        Only ``pdftomd-<64-hex-key>.md`` files are considered, so unrelated
+        user files sharing the directory, including other ``pdftomd-`` names,
+        are never deleted.
 
         Also sweeps crash-orphaned ``put`` temp files (``<key>_*.tmp``
         older than 24h) and pre-namespacing legacy hex-digest ``<key>.md``
@@ -470,6 +473,8 @@ class ResultCache:
             self._sweep_legacy_entries()
             entries: list[tuple[float, str]] = []
             for md_path in self.cache_dir.glob("pdftomd-*.md"):
+                if not _ENTRY_RE.match(md_path.name):
+                    continue
                 key = md_path.stem.removeprefix("pdftomd-")
                 meta_path = self._meta_path(key)
                 ts = md_path.stat().st_mtime

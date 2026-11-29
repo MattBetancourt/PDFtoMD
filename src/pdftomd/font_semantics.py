@@ -12,11 +12,14 @@ This adapter copies that evidence into Python values for page decisions:
   for the code, and no ActualText or ToUnicode continuation on the page emits
   the same value (their characters can share the glyph's origin).
 - Windows symbol-font producers write the private-use value U+F000 + code into
-  /ToUnicode. Such a value reads as the drawn glyph's Adobe Glyph List text
-  only when the resource is the unembedded standard 14 Type1 /Symbol under its
-  built-in encoding, its ToUnicode entry for the code is exactly U+F000 + code,
-  the AGL text is not itself private use, and the same ActualText and
-  continuation value guard as the oldstyle figures passes.
+  /ToUnicode. Such a value reads as the Adobe Glyph List text of the Symbol
+  glyph at that code (PDF 32000-1 Annex D.5) only when the resource is a Symbol
+  family font (the unembedded standard 14 Type1 /Symbol, unembedded SymbolMT,
+  StandardSymL or AdobeSymbol, or an embedded SymbolMT TrueType program whose
+  own name and platform 3 / encoding 0 cmap corroborate it) under its built-in
+  encoding, its ToUnicode entry for the code is exactly U+F000 + code, the AGL
+  text is not itself private use, and the same ActualText and continuation
+  value guard as the oldstyle figures passes.
 - A glyph is unresolved when its decoded value is not text: a control, a
   surrogate, or a U+FFFD that its font does not author. Authoring takes both
   a ToUnicode entry of exactly U+FFFD and a glyph name that resolves to U+FFFD
@@ -45,7 +48,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from pdfminer.glyphlist import glyphname2unicode
 
@@ -76,11 +79,59 @@ _OLDSTYLE_FIGURES = "".join(chr(value) for value in range(0xF730, 0xF73A))
 _SYMBOL_PRIVATE_USE_BASE = 0xF000
 _SYMBOL_PRIVATE_USE_VALUES = re.compile("[\uf000-\uf0ff]")
 _SYMBOL_PRIVATE_USE = "".join(chr(value) for value in range(0xF000, 0xF100))
+# The Adobe Symbol built-in encoding (PDF 32000-1:2008 Annex D.5): the glyph name
+# at each code from 0x20 to 0xFF, "-" where none is encoded. pdf-inspector's
+# SYMBOL_ENCODING table gives the same text for every code.
+_SYMBOL_ENCODING = (
+    "space exclam universal numbersign existential percent ampersand suchthat "
+    "parenleft parenright asteriskmath plus comma minus period slash zero one "
+    "two three four five six seven eight nine colon semicolon less equal "
+    "greater question congruent Alpha Beta Chi Delta Epsilon Phi Gamma Eta Iota "
+    "theta1 Kappa Lambda Mu Nu Omicron Pi Theta Rho Sigma Tau Upsilon sigma1 "
+    "Omega Xi Psi Zeta bracketleft therefore bracketright perpendicular "
+    "underscore radicalex alpha beta chi delta epsilon phi gamma eta iota phi1 "
+    "kappa lambda mu nu omicron pi theta rho sigma tau upsilon omega1 omega xi "
+    "psi zeta braceleft bar braceright similar - - - - - - - - - - - - - - - - "
+    "- - - - - - - - - - - - - - - - - Euro Upsilon1 minute lessequal fraction "
+    "infinity florin club diamond heart spade arrowboth arrowleft arrowup "
+    "arrowright arrowdown degree plusminus second greaterequal multiply "
+    "proportional partialdiff bullet divide notequal equivalence approxequal "
+    "ellipsis arrowvertex arrowhorizex carriagereturn aleph Ifraktur Rfraktur "
+    "weierstrass circlemultiply circleplus emptyset intersection union "
+    "propersuperset reflexsuperset notsubset propersubset reflexsubset element "
+    "notelement angle gradient registerserif copyrightserif trademarkserif "
+    "product radical dotmath logicalnot logicaland logicalor arrowdblboth "
+    "arrowdblleft arrowdblup arrowdblright arrowdbldown lozenge angleleft "
+    "registersans copyrightsans trademarksans summation parenlefttp parenleftex "
+    "parenleftbt bracketlefttp bracketleftex bracketleftbt bracelefttp "
+    "braceleftmid braceleftbt braceex - angleright integral integraltp "
+    "integralex integralbt parenrighttp parenrightex parenrightbt "
+    "bracketrighttp bracketrightex bracketrightbt bracerighttp bracerightmid "
+    "bracerightbt -"
+)
+_SYMBOL_GLYPH_NAMES = {
+    code: name
+    for code, name in zip(range(0x20, 0x100), _SYMBOL_ENCODING.split(), strict=True)
+    if name != "-"
+}
+# Symbol clones whose built-in encoding is the Symbol encoding, by exact name.
+_SYMBOL_ALIASES = frozenset({"SymbolMT", "StandardSymL", "AdobeSymbol"})
+_SYMBOL_FONT_NAMES = _SYMBOL_ALIASES | {"Symbol"}
+_SUBSET_TAG = re.compile(r"[A-Z]{6}\+")
+# How a Symbol family resource's glyphs relate to the Symbol encoding: "face" is
+# drawn from MuPDF's built-in Symbol face, "program" from an embedded Windows
+# symbol program, and "encoding" from a substitute face (a Latin fallback) whose
+# drawn glyph says nothing about the Symbol glyph.
+_SymbolSource = Literal["face", "program", "encoding"]
 # Unreadable ActualText may emit any value these normalizations replace.
 _NORMALIZED_VALUES = _OLDSTYLE_FIGURES + _SYMBOL_PRIVATE_USE
 _REPLACEMENT_CHARACTER = 0xFFFD
 _AGL_BMP_NAME = re.compile(r"uni(?:[0-9A-F]{4})+")
 _AGL_SCALAR_NAME = re.compile(r"u[0-9A-F]{4,6}")
+# Glyph names the Adobe Glyph List lacks but pdf-inspector's glyph_names.rs
+# (commit ef52f77) maps: the CMMI10 hook arrows at codes 2C and 2D. The peer
+# entries are taken as written, including their direction.
+_PEER_GLYPH_NAMES = {"arrowhookleft": "↪", "arrowhookright": "↩"}
 
 # A character origin rounded to 0.001pt; a glyph key adds its code point.
 OriginKey = tuple[float, float]
@@ -107,8 +158,8 @@ class _Glyph:
 class _FontResource:
     descriptor: Any
     letter_family: str | None
-    # The unembedded standard 14 Type1 /Symbol under its built-in encoding.
-    standard_symbol: bool = False
+    # A Symbol family font under its built-in encoding, and where its glyphs come from.
+    symbol: _SymbolSource | None = None
 
 
 @dataclass(frozen=True)
@@ -171,6 +222,8 @@ def _agl_component_text(component: str) -> str:
     """Map one AGL component; unknown or invalid names contribute no text."""
     if component in glyphname2unicode:
         return glyphname2unicode[component]
+    if component in _PEER_GLYPH_NAMES:
+        return _PEER_GLYPH_NAMES[component]
     if _AGL_BMP_NAME.fullmatch(component):
         values = [int(component[i : i + 4], 16) for i in range(3, len(component), 4)]
     elif _AGL_SCALAR_NAME.fullmatch(component):
@@ -524,14 +577,19 @@ def _oldstyle_digit(glyph: _Glyph, unicode_map: Any, mupdf: Any) -> str | None:
     return digit
 
 
-def _symbol_text(glyph: _Glyph, unicode_map: Any, mupdf: Any) -> str | None:
-    """Return the AGL text of a standard Symbol glyph reported at U+F000 + code.
+def _symbol_text(
+    glyph: _Glyph, unicode_map: Any, mupdf: Any, source: _SymbolSource
+) -> str | None:
+    """Return the AGL text of the Symbol glyph at a code reported as U+F000 + code.
 
     The font's ToUnicode entry for the code must be exactly that private-use
     value, so any other present entry, including a usable explicit mapping or
-    other private-use text, wins. The drawn glyph's own name supplies the text;
-    names whose AGL value is itself private use, or that are unknown, keep the
-    reported value.
+    other private-use text, wins. The Annex D.5 glyph name at the code supplies
+    the text; names whose AGL value is itself private use, or that are unknown,
+    keep the reported value. Where the drawn glyph is Symbol's own, its name
+    must give the same text: a "face" glyph must name it, a "program" glyph may
+    be unnamed but must not name another glyph. A substitute face ("encoding")
+    draws something else, so its glyph name is not consulted.
     """
     private_use = _SYMBOL_PRIVATE_USE_BASE + glyph.cid
     if (
@@ -542,22 +600,84 @@ def _symbol_text(glyph: _Glyph, unicode_map: Any, mupdf: Any) -> str | None:
         or mupdf.ll_pdf_lookup_cmap(unicode_map, glyph.cid) != private_use
     ):
         return None
-    text = _glyph_name_text(glyph.glyph_name)
+    text = _glyph_name_text(_SYMBOL_GLYPH_NAMES.get(glyph.cid))
     if not text or any(
         _is_suspect_character(character) or _is_private_use(ord(character))
         for character in text
     ):
         return None
+    drawn = _glyph_name_text(glyph.glyph_name)
+    if drawn != text and (source == "face" or (source == "program" and drawn)):
+        return None
     return text
 
 
-def _is_standard_symbol(document: Any, xref: int, descriptor: Any) -> bool:
-    """Whether a font resource is the unembedded standard 14 Symbol font.
+def _sfnt_tables(program: bytes) -> dict[bytes, bytes]:
+    """Return a TrueType program's tables by tag; malformed data yields none."""
+    if len(program) < 12 or program[:4] not in (b"\x00\x01\x00\x00", b"true"):
+        return {}
+    tables: dict[bytes, bytes] = {}
+    for index in range(int.from_bytes(program[4:6], "big")):
+        record = program[12 + 16 * index : 28 + 16 * index]
+        if len(record) < 16:
+            break
+        offset = int.from_bytes(record[8:12], "big")
+        length = int.from_bytes(record[12:16], "big")
+        if offset + length <= len(program):
+            tables[record[:4]] = program[offset : offset + length]
+    return tables
+
+
+def _is_windows_symbol_program(program: bytes) -> bool:
+    """Whether a TrueType program names itself SymbolMT and has a (3,0) cmap.
+
+    Windows symbol fonts carry a cmap subtable for platform 3, encoding 0, which
+    places each Symbol code at U+F000 + code, and name the face SymbolMT (PostScript
+    name, name ID 6). The PDF's own /BaseFont can rename an unrelated face, so the
+    program's name corroborates it.
+    """
+    tables = _sfnt_tables(program)
+    cmap = tables.get(b"cmap", b"")
+    naming = tables.get(b"name", b"")
+    if len(cmap) < 4 or len(naming) < 6:
+        return False
+    symbolic = any(
+        cmap[4 + 8 * index : 8 + 8 * index].startswith(b"\x00\x03\x00\x00")
+        for index in range(int.from_bytes(cmap[2:4], "big"))
+    )
+    storage = int.from_bytes(naming[4:6], "big")
+    names: set[str] = set()
+    for index in range(int.from_bytes(naming[2:4], "big")):
+        record = naming[6 + 12 * index : 18 + 12 * index]
+        if len(record) < 12 or int.from_bytes(record[6:8], "big") != 6:
+            continue
+        start = storage + int.from_bytes(record[10:12], "big")
+        raw = naming[start : start + int.from_bytes(record[8:10], "big")]
+        encoding = (
+            "utf-16-be" if int.from_bytes(record[0:2], "big") in (0, 3) else "latin-1"
+        )
+        names.add(_SUBSET_TAG.sub("", raw.decode(encoding, "replace"), count=1))
+    return symbolic and "SymbolMT" in names
+
+
+def _symbol_source(
+    document: Any, xref: int, descriptor: Any, mupdf: Any
+) -> _SymbolSource | None:
+    """Return how a font resource draws the Symbol encoding, or None if it is not Symbol.
 
     PDF 32000-1 defines /BaseFont /Symbol, unembedded, as the standard font
     whose built-in encoding (Annex D.5) applies when the dictionary has no
-    /Encoding. Aliases MuPDF also maps to its Symbol face (SymbolMT, TrueType
-    subtypes, style suffixes) and subset-tagged names are not that font.
+    /Encoding. These also qualify, by exact name and with no /Encoding:
+
+    - unembedded SymbolMT (TrueType or Type1), which MuPDF draws with its Symbol
+      face ("face"), as pdf-inspector's built-in encoding reads SymbolMT;
+    - unembedded StandardSymL and AdobeSymbol, which MuPDF does not know and
+      draws with a substitute face ("encoding");
+    - an embedded simple TrueType SymbolMT, its subset tag allowed, whose
+      program names itself SymbolMT and has a platform 3 / encoding 0 cmap
+      ("program").
+
+    Style suffixes, other prefixes and an unembedded subset tag are other fonts.
 
     Only direct name values qualify: an indirect /Subtype or /BaseFont object
     is not read, and an indirect /Encoding object counts as present, so those
@@ -565,21 +685,45 @@ def _is_standard_symbol(document: Any, xref: int, descriptor: Any) -> bool:
     absent. A font dictionary written directly in /Resources has no xref of
     its own (PyMuPDF reports 0) and is likewise never treated as Symbol.
 
-    Embedding is judged from keys alone, never by reading the program: any
-    non-null /FontFile, /FontFile2 or /FontFile3 entry, even one that is not a
-    stream and that MuPDF ignores, disqualifies the resource.
+    Embedding is judged from keys alone: any non-null /FontFile, /FontFile2 or
+    /FontFile3 entry, even one that is not a stream and that MuPDF ignores,
+    disqualifies an unembedded name. Only an embedded SymbolMT reads its
+    /FontFile2 program, and an unreadable program is not Symbol.
     """
-    return (
-        xref > 0
-        and document.xref_get_key(xref, "Subtype") == ("name", "/Type1")
-        and document.xref_get_key(xref, "BaseFont") == ("name", "/Symbol")
-        and document.xref_get_key(xref, "Encoding")[0] == "null"
-        and not descriptor.is_embedded
-        and all(
-            document.xref_get_key(xref, f"FontDescriptor/{key}")[0] == "null"
-            for key in ("FontFile", "FontFile2", "FontFile3")
-        )
-    )
+    if xref <= 0 or document.xref_get_key(xref, "Encoding")[0] != "null":
+        return None
+    kinds = [
+        document.xref_get_key(xref, "Subtype"),
+        document.xref_get_key(xref, "BaseFont"),
+    ]
+    if any(kind != "name" for kind, _ in kinds):
+        return None
+    subtype, name = (value.removeprefix("/") for _, value in kinds)
+    files = {
+        key: document.xref_get_key(xref, f"FontDescriptor/{key}")[0]
+        for key in ("FontFile", "FontFile2", "FontFile3")
+    }
+    if not descriptor.is_embedded and all(kind == "null" for kind in files.values()):
+        if name == "Symbol" and subtype == "Type1":
+            return "face"
+        if name == "SymbolMT" and subtype in ("Type1", "TrueType"):
+            return "face"
+        if name in ("StandardSymL", "AdobeSymbol") and subtype in ("Type1", "TrueType"):
+            return "encoding"
+        return None
+    if (
+        subtype == "TrueType"
+        and _SUBSET_TAG.sub("", name, count=1) == "SymbolMT"
+        and files["FontFile2"] == "xref"
+        and files["FontFile"] == files["FontFile3"] == "null"
+    ):
+        try:
+            extracted = document.extract_font(xref)
+        except _inspection_errors(mupdf):
+            return None
+        if extracted[1] == "ttf" and _is_windows_symbol_program(extracted[3]):
+            return "program"
+    return None
 
 
 def _letter_replacements(
@@ -615,12 +759,14 @@ def _letter_replacements(
         elif (
             not glyph.actual_text
             and len(resources) == 1
-            and resources[0].standard_symbol
+            and resources[0].symbol
             # An authored character with this value may share the key.
             and glyph.unicode not in shifted_values
         ):
             cmap = resources[0].descriptor.to_unicode
-            replacement = _symbol_text(glyph, cmap, mupdf) or original
+            replacement = (
+                _symbol_text(glyph, cmap, mupdf, resources[0].symbol) or original
+            )
         key = (*_origin_key(*glyph.origin), glyph.unicode)
         candidates.setdefault(key, set()).add(replacement)
     return {
@@ -650,41 +796,79 @@ def _glyph_evidence(
             xref = record[0]
             if record[2] == "Type3":
                 if suspect and xref not in type3_maps:
-                    type3_maps[xref] = _type3_unicode_map(pdf, document, xref, mupdf)
-                    type3_names[xref] = _type3_glyph_names(pdf, xref, mupdf)
+                    # An unreadable resource remains an unknown candidate:
+                    # excluding it could falsely prove another resource authors
+                    # U+FFFD. Retain an acquired map even if the name read fails.
+                    type3_maps[xref] = None
+                    type3_names[xref] = {}
+                    try:
+                        type3_maps[xref] = _type3_unicode_map(
+                            pdf, document, xref, mupdf
+                        )
+                    except _inspection_errors(mupdf):
+                        logger.warning(
+                            "Unable to inspect Type3 font Unicode map %s",
+                            xref,
+                            exc_info=True,
+                        )
+                    try:
+                        type3_names[xref] = _type3_glyph_names(pdf, xref, mupdf)
+                    except _inspection_errors(mupdf):
+                        logger.warning(
+                            "Unable to inspect Type3 font glyph names %s",
+                            xref,
+                            exc_info=True,
+                        )
                 continue
             if xref in descriptors:
                 continue
-            reference = pdf.pdf_new_indirect(xref, 0)
-            descriptor = mupdf.ll_pdf_load_font(
-                pdf.m_internal, mupdf.PdfObj().m_internal, reference.m_internal
-            )
+            try:
+                reference = pdf.pdf_new_indirect(xref, 0)
+                descriptor = mupdf.ll_pdf_load_font(
+                    pdf.m_internal, mupdf.PdfObj().m_internal, reference.m_internal
+                )
+            except _inspection_errors(mupdf):
+                logger.warning(
+                    "Unable to inspect font resource %s", xref, exc_info=True
+                )
+                continue
             descriptors[xref] = descriptor
 
         resource_pointers: dict[int, list[_FontResource]] = {}
         for xref, descriptor in descriptors.items():
             family = None
             if style_families:
-                _, extension, subtype, program = document.extract_font(xref)
-                if subtype == "Type1" and program:
-                    # PDF /BaseFont names can rename an unrelated embedded face.
-                    # Corroborate with the embedded program's own font name.
-                    family = _letter_family(_program_font_name(extension, program))
-            standard_symbol = symbol_private_use and _is_standard_symbol(
-                document, xref, descriptor
-            )
+                try:
+                    _, extension, subtype, program = document.extract_font(xref)
+                except _inspection_errors(mupdf):
+                    logger.warning(
+                        "Unable to inspect font letter identity %s", xref, exc_info=True
+                    )
+                else:
+                    if subtype == "Type1" and program:
+                        # PDF /BaseFont names can rename an unrelated embedded face.
+                        # Corroborate with the embedded program's own font name.
+                        family = _letter_family(_program_font_name(extension, program))
+            symbol = None
+            if symbol_private_use:
+                try:
+                    symbol = _symbol_source(document, xref, descriptor, mupdf)
+                except _inspection_errors(mupdf):
+                    logger.warning(
+                        "Unable to inspect font Symbol identity %s", xref, exc_info=True
+                    )
             resource_pointers.setdefault(int(descriptor.font.this), []).append(
                 _FontResource(
                     descriptor=descriptor,
                     letter_family=family if family in style_families else None,
-                    standard_symbol=standard_symbol,
+                    symbol=symbol,
                 )
             )
         # CMMI digits check each code's own ToUnicode entry, so any map may need it.
         # Symbol private-use values come from a present ToUnicode map.
         style = any(
             resource.letter_family == "cmmi"
-            or resource.standard_symbol
+            or resource.symbol
             or (resource.letter_family and not resource.descriptor.to_unicode)
             for resources in resource_pointers.values()
             for resource in resources
@@ -797,8 +981,8 @@ def find_glyph_evidence(
     ``block_span_texts`` holds each structured-text block's span texts in
     order. The pass runs only when a block shows a non-text character, or,
     with ``style``, when a CMSY/MSBM resource could need styling, a CMMI
-    resource could have drawn a shown oldstyle-figure value, or a standard
-    Symbol resource could have drawn a shown U+F000..U+F0FF value. Inspection
+    resource could have drawn a shown oldstyle-figure value, or a Symbol
+    family resource could have drawn a shown U+F000..U+F0FF value. Inspection
     failure is logged and returns an incomplete result.
     """
     import pymupdf.mupdf as mupdf
@@ -834,7 +1018,11 @@ def find_glyph_evidence(
         # dictionary itself decides.
         may_symbol = (
             style
-            and any(record[2:4] == ("Type1", "Symbol") for record in records)
+            and any(
+                record[2] in ("Type1", "TrueType")
+                and _SUBSET_TAG.sub("", record[3], count=1) in _SYMBOL_FONT_NAMES
+                for record in records
+            )
             and any(_SYMBOL_PRIVATE_USE_VALUES.search(text) for text in texts)
         )
         if not may_style and not may_symbol and not suspect_blocks:

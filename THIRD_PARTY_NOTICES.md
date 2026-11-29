@@ -12,10 +12,12 @@ uses the AGPL option and retains its AGPL-3.0-or-later project scope.
 
 ## Adapted source and mechanisms included in the package
 
-The Python implementations below modify and translate selected upstream
-mechanisms for this project's PyMuPDF geometry, region and text models. They are
-adaptations, rather than unmodified copies of the upstream libraries. Module
-names refer to files under `src/pdftomd/`.
+The Python implementations below translate and modify selected upstream
+mechanisms for this project's PyMuPDF geometry, region and text models. Except
+for the one data table identified under pdf-inspector, they are adaptations
+rather than unmodified copies of the upstream code. Module names refer to files
+under `src/pdftomd/`. Each liteparse-derived module also carries a file header
+stating that it was modified.
 
 ### liteparse: Apache-2.0
 
@@ -29,6 +31,9 @@ Source: [run-llama/liteparse 2.16.0, commit
 | `text_flow.py`, `regions.py` | `crates/liteparse/src/projection.rs`: XY-cut bounds, obstacle projection and fill statistics, adapted to the local region forest. |
 | `flow_headings.py` | `markdown_layout/headings.rs`, `lists.rs`, `paragraphs.rs`, `classify.rs` and `projection.rs`: heading guards, caption and attribution prefixes, list parsing, continuation and monospaced-text hints. |
 | `paragraphs.py` | `markdown_layout/paragraphs.rs`: paragraph-continuation evidence mapped to local line records. |
+| `contents_page.py` | `markdown_layout/headings.rs` (`page_is_toc` and helpers, L195-L355) and `markdown_layout/classify.rs` (contents-title fallback of `classify_page_with_filters`, L39-L133): contents-page detection with the upstream thresholds and guards. |
+| `visual_lines.py` | `crates/liteparse/src/bidi.rs` (L15-L70) and `projection.rs` (L4828-L4905): right-to-left majority test and the running-top/height line predicate. |
+| `links.py` | `crates/liteparse/src/extract.rs` (L572-L616): URI-annotation item gathering, rectangle-height guard and first-target assignment, adapted to glyph-center admission. |
 
 The abbreviated `markdown_layout/` paths above are relative to
 `crates/liteparse/src/`. The pinned tree has an Apache-2.0 `LICENSE` and no
@@ -44,13 +49,18 @@ ef52f77850b29189048797a48b24862251f54fe7](https://github.com/firecrawl/pdf-inspe
 | Project modules | Adapted upstream source and mechanism |
 | --- | --- |
 | `heading_veto.py`, `heading_sequences.py`, `flow_headings.py` | `src/markdown/classify.rs`, `heading.rs`, `analysis.rs`, `convert.rs` and `preprocess.rs`: caption exclusions, heading numbering and typography, contents suppression and line joining. |
-| `fontstats.py` | `src/markdown/preprocess.rs` and `analysis.rs`: caption spacing and base-font preparation. |
-| `layout_cuts.py`, `text_flow.py`, `column_stage.py` | `src/extractor/layout.rs`: matching column sets, band merging, prose-column and list-marker guards, adapted to the local forest and atomic barriers. |
+| `fontstats.py` | `src/markdown/heading.rs`, `preprocess.rs` and `analysis.rs`: dominant font size, caption spacing and base-font preparation. |
+| `layout_cuts.py`, `text_flow.py`, `column_stage.py` | `src/extractor/layout.rs` (and `cross_region.rs` for `text_flow.py`): matching column sets, band merging, prose-column and list-marker guards, adapted to the local forest and atomic barriers. |
 | `table_hypotheses.py`, `table_continuations.py` | `src/tables/format.rs`: selected ruled-table assignment and continuation/header guards, combined with the liteparse adaptation. |
+| `track_runs.py`, `table_tracks.py` | `src/tables/grid.rs` (`find_column_index`) and `detect_heuristic.rs`: nearest-column assignment, combined with the liteparse adaptation. |
+| `open_edge_header.py` | `src/tables/detect_lines.rs`, `detect_rects.rs` and `tables/mod.rs`: the open-edge grid rule that joins a column-label row above a ruled table's top rule, with its rule-intake and merging guards. |
+| `glyphs.py`, `text_lines.py` | `remap_texcm_math_symbols`: the malformed `TeXCMMathsSymbols` character remap. `glyphs.py` reproduces this table unchanged; `text_lines.py` applies it. |
+| `font_semantics.py` | `glyph_names.rs`: two glyph names (`arrowhookleft`, `arrowhookright`) that the Adobe Glyph List lacks. |
+| `fonts.py` | Font size computed as the absolute `Tf` size times the text-matrix scale, as pdf-inspector sizes text. |
 
 Copyright (c) 2026 Firecrawl. The full upstream MIT notice is reproduced below.
-This attribution covers the selected code and constants; it does not imply that
-pdf-inspector's bundled Adobe CMaps or optional OCR models are included here.
+This attribution covers the selected code, data and constants; it does not imply
+that pdf-inspector's bundled Adobe CMaps or optional OCR models are included here.
 
 ### Docling: MIT
 
@@ -65,23 +75,58 @@ normalization, models or weights.
 Copyright The Docling Contributors. The full upstream MIT notice is reproduced
 below.
 
-### Algorithm reference: OpenDataLoader PDF
+### Algorithm references
 
-The shared-gutter banner-cut guard in `text_flow.py` was informed by
-`XYCutPlusPlusSorter.recursiveSegment`, [OpenDataLoader PDF 2.5.14, commit
-215e80f11b23ac55feb8a91a754244ad78dc3069](https://github.com/opendataloader-project/opendataloader-pdf/blob/215e80f11b23ac55feb8a91a754244ad78dc3069/java/opendataloader-pdf-core/src/main/java/org/opendataloader/pdf/processors/readingorder/XYCutPlusPlusSorter.java).
-This is a local geometric guard derived from the algorithm comparison, not a
-translation or inclusion of that Java sorter or its veraPDF dependencies.
-The referenced sorter identifies Copyright 2025-2026 Hancom Inc. and Apache-2.0.
+These are local implementations informed by a reference; no upstream code is
+translated or included.
+
+- The shared-gutter banner-cut guard in `text_flow.py` was informed by
+  `XYCutPlusPlusSorter.recursiveSegment`, [OpenDataLoader PDF 2.5.14, commit
+  215e80f11b23ac55feb8a91a754244ad78dc3069](https://github.com/opendataloader-project/opendataloader-pdf/blob/215e80f11b23ac55feb8a91a754244ad78dc3069/java/opendataloader-pdf-core/src/main/java/org/opendataloader/pdf/processors/readingorder/XYCutPlusPlusSorter.java).
+  It is not a translation or inclusion of that Java sorter or its veraPDF
+  dependencies. The referenced sorter identifies Copyright 2025-2026 Hancom Inc.
+  and Apache-2.0.
+- The empty row and column compaction in `table_hypotheses.py` follows the
+  index compaction in Docling's TableFormer predictor (`tf_predictor.py`,
+  docling-ibm-models, MIT).
+- `regions.py` and `vector_grid.py` use pdfplumber's default snap, join and
+  edge-length tolerance values (pdfplumber, MIT) as numeric constants.
 
 ## Required runtime dependencies
 
+These are the direct requirements of `pdftomd`:
+
 | Package | License | Project |
 | --- | --- | --- |
-| PyMuPDF | AGPL-3.0 or Artifex Commercial License (dual) | https://github.com/pymupdf/pymupdf |
-| pdfminer.six | MIT | https://github.com/pdfminer/pdfminer.six |
-| Pillow | MIT-CMU | https://github.com/python-pillow/Pillow |
-| pypdf | BSD-3-Clause | https://github.com/py-pdf/pypdf |
+| PyMuPDF 2.2 | AGPL-3.0 or Artifex Commercial License (dual) | https://github.com/pymupdf/pymupdf |
+| pdfminer.six 20251230 | MIT | https://github.com/pdfminer/pdfminer.six |
+| Pillow 12.2.0 | MIT-CMU | https://github.com/python-pillow/Pillow |
+| pypdf 6.12.1 | BSD-3-Clause | https://github.com/py-pdf/pypdf |
+
+Installing them also installs these transitive packages (versions as resolved on
+2026-11-29 for Windows, Python 3.12):
+
+| Package | Required by | License (from installed metadata) |
+| --- | --- | --- |
+| pymupdf-layout 2.2, pymupdf4llm 2.2 | PyMuPDF | Empty compatibility packages with no license metadata; their code now ships inside PyMuPDF under its license |
+| onnxruntime 1.32.0 | PyMuPDF | MIT (bundles `ThirdPartyNotices.txt`) |
+| numpy 2.5.5 | PyMuPDF, onnxruntime | BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0 |
+| networkx 3.7 | PyMuPDF | BSD-3-Clause |
+| psutil 7.2.2 | PyMuPDF | BSD-3-Clause |
+| PyYAML 6.0.4 | PyMuPDF | MIT |
+| tabulate 0.10.0 | PyMuPDF | MIT |
+| protobuf 7.36.2 | onnxruntime | BSD-3-Clause |
+| flatbuffers 25.12.19 | onnxruntime | Apache-2.0 |
+| packaging 26.4 | onnxruntime | Apache-2.0 OR BSD-2-Clause |
+| charset-normalizer 3.5.3 | pdfminer.six | MIT |
+| cryptography 50.0.2 | pdfminer.six | Apache-2.0 OR BSD-3-Clause |
+| cffi 2.1.1 | cryptography | MIT-0 |
+| pycparser 3.12 | cffi | BSD-3-Clause |
+
+PyMuPDF 2.2 also ships its layout code and ONNX model files inside the
+`pymupdf` package, under the package's license. These licenses permit use with
+an AGPL-3.0-or-later project. Resolved versions can differ by platform and date;
+check them again before distributing an environment that contains them.
 
 ## Optional OCR extras
 
@@ -90,20 +135,20 @@ The referenced sorter identifies Copyright 2025-2026 Hancom Inc. and Apache-2.0.
 | pytesseract (`ocr-tesseract`) | Apache-2.0 | https://github.com/madmaze/pytesseract |
 | Tesseract OCR binary (external, required by pytesseract) | Apache-2.0 | https://github.com/tesseract-ocr/tesseract |
 | rapidocr (`ocr-rapid`) | Apache-2.0 | https://github.com/RapidAI/RapidOCR |
-| onnxruntime (`ocr-rapid`) | MIT | https://onnxruntime.ai |
+| onnxruntime (`ocr-rapid`; also a PyMuPDF requirement) | MIT | https://onnxruntime.ai |
 | opencv-python (`ocr-rapid`) | MIT (wrapper); OpenCV is Apache-2.0 | https://github.com/opencv/opencv-python |
 
 The opencv-python wheels bundle further third-party components; their licenses are
 listed in the project's
 [LICENSE-3RD-PARTY.txt](https://github.com/opencv/opencv-python/blob/master/LICENSE-3RD-PARTY.txt).
 
-License sources: installed package metadata (`importlib.metadata`) for PyMuPDF,
-pdfminer.six, Pillow, pypdf and pytesseract; PyPI project metadata and the
-projects' own license files or READMEs for the rest. Required runtime packages and pytesseract were rechecked against installed metadata
-on 2026-11-19. The uninstalled rapidocr, onnxruntime and opencv-python entries
-retain the 2026-11-05 upstream check; verify their resolved versions before
-distributing an environment containing them. These rows do not inventory model
-weights or every library bundled by optional wheels.
+License sources: installed package metadata (`importlib.metadata`) for the
+required runtime packages and their transitive packages, checked on 2026-11-29;
+pytesseract was checked against installed metadata on 2026-11-19. The
+uninstalled rapidocr and opencv-python entries retain the 2026-11-05 upstream
+check; verify their resolved versions before distributing an environment
+containing them. These rows do not inventory model weights or every library
+bundled by optional wheels.
 
 ## Retained upstream license texts
 

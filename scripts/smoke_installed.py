@@ -14,8 +14,9 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
-import pdftomd
 import pymupdf
+
+import pdftomd
 
 
 def main() -> None:
@@ -23,11 +24,10 @@ def main() -> None:
     from pdftomd import extract_text_from_pdf
     from pdftomd.concurrency import ProcessPoolExecutor
 
-    assert pdftomd.__version__ == "0.3.31"
-    assert importlib.metadata.version("pdftomd") == "0.3.31"
+    assert pdftomd.__version__ == "0.3.51"
+    assert importlib.metadata.version("pdftomd") == "0.3.51"
     assert importlib.util.find_spec("pdf_text_extractor") is None
     assert importlib.util.find_spec("pytesseract") is None
-    assert importlib.util.find_spec("psutil") is None
     assert shutil.which("pdftomd") is not None
     assert "site-packages" in str(Path(pdftomd.__file__).resolve())
     with tempfile.TemporaryDirectory(prefix="pdftomd-smoke-") as temporary:

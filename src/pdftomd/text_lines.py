@@ -9,7 +9,11 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Final
 
 from pdftomd.fonts import is_tex_bold_font
-from pdftomd.glyphs import decode_math_char, to_subscript, to_superscript
+from pdftomd.glyphs import (
+    TEX_CM_MATH_SYMBOLS_BUG_MAP,
+    to_subscript,
+    to_superscript,
+)
 from pdftomd.links import glyph_targets
 from pdftomd.page_model import PageText, TextLine, Word
 
@@ -24,6 +28,7 @@ if TYPE_CHECKING:
 #: character size), well under a word space (about 0.25em). MuPDF character
 #: boxes span ascender to descender (about 1.2em), so on them it is about 0.12em.
 WORD_GAP_EM: Final = 0.1
+_TEXCM_FONT: Final = "texcmmathssymbols"
 _BOLD_NAME_PARTS: Final = ("bold", "black", "heavy", "semibold", "bld")
 
 
@@ -37,7 +42,6 @@ class SpanRun:
     flags: int
     origin_y: float
     bbox: BBox
-    has_to_unicode: bool
     visible_char_count: int | None = None
 
 
@@ -55,14 +59,29 @@ class LineDecoding:
     scripts: tuple[Script, ...]
 
 
-def decode_glyph_text(text: str, font: str, *, has_to_unicode: bool) -> str:
-    """Repair TeXCMMathsSymbol slots in a font without a ToUnicode map.
+def decode_glyph_text(text: str, font: str) -> str:
+    """Remap the misnamed glyphs of a ``TeXCMMathsSymbols`` subset font.
 
-    Other text is already Unicode from the PDF backend and passes unchanged.
+    After the ``ABCDEF+`` subset prefix, a BaseFont equal to
+    ``TeXCMMathsSymbols`` (case-insensitive, plural only) has its decoded text
+    remapped one character to one through ``TEX_CM_MATH_SYMBOLS_BUG_MAP``,
+    whether or not the font carries a ToUnicode. Other fonts pass unchanged.
+    This is pdf-inspector's ``remap_texcm_math_symbols``
+    (docs/decisions.md, "Port pdf-inspector's TeXCMMathsSymbols remap").
     """
-    if has_to_unicode or "texcmmathssymbol" not in font.lower():
+    if not _is_texcm_font(font):
         return text
-    return decode_math_char(text, font)
+    return _remap_texcm_text(text)
+
+
+def _is_texcm_font(font: str) -> bool:
+    """Whether a BaseFont is ``TeXCMMathsSymbols`` after its subset prefix."""
+    return font.rsplit("+", 1)[-1].lower() == _TEXCM_FONT
+
+
+def _remap_texcm_text(text: str) -> str:
+    """Remap ``TeXCMMathsSymbols`` glyph text one character to one."""
+    return "".join(TEX_CM_MATH_SYMBOLS_BUG_MAP.get(char, char) for char in text)
 
 
 def script_text(text: str, script: Script) -> str:
@@ -210,9 +229,7 @@ def _decode_runs(
         scripts.append(script)
         if not run.text:
             continue
-        decoded = decode_glyph_text(
-            run.text, run.font, has_to_unicode=run.has_to_unicode
-        )
+        decoded = decode_glyph_text(run.text, run.font)
         if script != "base":
             decoded = script_text(decoded.lstrip(), script)
         parts.append(decoded)
@@ -308,35 +325,54 @@ def _word_groups(glyphs: list[_Glyph], *, horizontal: bool) -> list[list[_Glyph]
 
 def _word(word_id: int, line_id: int, glyphs: list[_Glyph]) -> Word:
     scripts: set[Script] = {glyph.script for glyph in glyphs}
-    runs: list[tuple[int, str, tuple[int, ...]]] = []
+    run_span_ids: list[int] = []
+    run_staged: list[list[str]] = []
+    run_char_ids: list[list[int]] = []
     run_scripts: list[Script] = []
+    # Typography depends on the span only, so it is read once per distinct span.
+    word_spans: dict[int, Span] = {}
+    x0, y0, x1, y1 = glyphs[0].bbox
     for glyph in glyphs:
-        if runs and runs[-1][0] == glyph.span.id:
-            span_id, staged, ids = runs[-1]
-            runs[-1] = (span_id, staged + glyph.staged_text, (*ids, glyph.char_id))
+        span = glyph.span
+        if run_span_ids and run_span_ids[-1] == span.id:
+            run_staged[-1].append(glyph.staged_text)
+            run_char_ids[-1].append(glyph.char_id)
         else:
-            runs.append((glyph.span.id, glyph.staged_text, (glyph.char_id,)))
+            run_span_ids.append(span.id)
+            run_staged.append([glyph.staged_text])
+            run_char_ids.append([glyph.char_id])
             run_scripts.append(glyph.staged_script)
+            if span.id not in word_spans:
+                word_spans[span.id] = span
+        # Strict comparisons keep the first extremum, as min() and max() do.
+        gx0, gy0, gx1, gy1 = glyph.bbox
+        if gx0 < x0:
+            x0 = gx0
+        if gy0 < y0:
+            y0 = gy0
+        if gx1 > x1:
+            x1 = gx1
+        if gy1 > y1:
+            y1 = gy1
+    distinct_spans = word_spans.values()
     return Word(
         id=word_id,
         line_id=line_id,
         text="".join(glyph.text for glyph in glyphs),
-        bbox=(
-            min(glyph.bbox[0] for glyph in glyphs),
-            min(glyph.bbox[1] for glyph in glyphs),
-            max(glyph.bbox[2] for glyph in glyphs),
-            max(glyph.bbox[3] for glyph in glyphs),
-        ),
+        bbox=(x0, y0, x1, y1),
         char_bboxes=tuple(glyph.bbox for glyph in glyphs),
-        size=max(glyph.span.size for glyph in glyphs),
-        bold=all(is_bold_font(glyph.span.font, glyph.span.flags) for glyph in glyphs),
-        italic=all(
-            is_italic_font(glyph.span.font, glyph.span.flags) for glyph in glyphs
-        ),
+        size=max(span.size for span in distinct_spans),
+        bold=all(is_bold_font(span.font, span.flags) for span in distinct_spans),
+        italic=all(is_italic_font(span.font, span.flags) for span in distinct_spans),
         script=scripts.pop() if len(scripts) == 1 else "mixed",
         char_ids=tuple(glyph.char_id for glyph in glyphs),
         staged_text="".join(glyph.staged_text for glyph in glyphs),
-        span_runs=tuple(runs),
+        span_runs=tuple(
+            (span_id, "".join(staged), tuple(char_ids))
+            for span_id, staged, char_ids in zip(
+                run_span_ids, run_staged, run_char_ids, strict=True
+            )
+        ),
         run_scripts=tuple(run_scripts),
         glyph_texts=tuple(glyph.text for glyph in glyphs),
         staged_glyph_texts=tuple(glyph.staged_text for glyph in glyphs),
@@ -374,7 +410,6 @@ def build_text(geometry: PageGeometry) -> PageText:
                 flags=span.flags,
                 origin_y=span.origin[1],
                 bbox=span.bbox,
-                has_to_unicode=span.has_to_unicode,
                 visible_char_count=sum(
                     bool(char.text.strip())
                     for _, char in chars_by_span.get(span.id, [])
@@ -391,36 +426,27 @@ def build_text(geometry: PageGeometry) -> PageText:
         owned_scripts = (
             owned_decoding.scripts if owned_decoding is not None else decoding.scripts
         )
-        glyphs = [
-            _Glyph(
-                text,
-                char.bbox,
-                span,
-                script,
-                char_id,
-                script_text(
-                    decode_glyph_text(
-                        char.text, span.font, has_to_unicode=span.has_to_unicode
-                    ),
-                    owned_script,
-                ),
-                owned_script,
-            )
-            for span, script, owned_script in zip(
-                spans, decoding.scripts, owned_scripts, strict=True
-            )
+        glyphs: list[_Glyph] = []
+        for span, script, owned_script in zip(
+            spans, decoding.scripts, owned_scripts, strict=True
+        ):
+            texcm = _is_texcm_font(span.font)
             for char_id, char in _script_chars(
                 chars_by_span.get(span.id, []), owned_script
-            )
-            if (
-                text := script_text(
-                    decode_glyph_text(
-                        char.text, span.font, has_to_unicode=span.has_to_unicode
-                    ),
-                    script,
-                )
-            )
-        ]
+            ):
+                decoded = _remap_texcm_text(char.text) if texcm else char.text
+                if text := script_text(decoded, script):
+                    glyphs.append(
+                        _Glyph(
+                            text,
+                            char.bbox,
+                            span,
+                            script,
+                            char_id,
+                            script_text(decoded, owned_script),
+                            owned_script,
+                        )
+                    )
         first_word_id = len(words)
         for group in _word_groups(glyphs, horizontal=source.direction == (1.0, 0.0)):
             words.append(_word(len(words), source.id, group))

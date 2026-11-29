@@ -3,23 +3,39 @@
 from __future__ import annotations
 
 import os
+import sys
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from pdftomd.artefacts import (
+    current_artefact_journal,
+    use_artefact_journal,
+)
+from pdftomd.stderr_warnings import (
+    CLI_DIAGNOSTICS,
+    cli_diagnostics_to_stderr,
+)
+
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-# Conservative per-worker RSS budget (MiB) for the memory-aware auto cap.
-# Measured on a 24-page academic PDF: ~220 MiB embedded-only, ~300-400 MiB
-# with OCR fallback per single-page run, plus interpreter baseline. 500 MiB
-# keeps a full chunk + OCR pixmaps + page analysis under budget.
+# Conservative per-worker PSS/RSS budget (MiB) for the memory-aware auto cap.
+# Calibrated against Kaggle v3 4-worker PSS measurements across real-world PDFs:
+# ~114-457 MiB/worker across OpenStax, FAA p200, ERP, ACL2022, ACL2020, and
+# budget-2025-app (~282 MiB/worker for 4-worker OCR on 568-page scans;
+# ~386 MiB marginal / ~589 MiB total per worker on ipcc-ar6-wg3 before the
+# pre-pass streaming cut). 500 MiB plus RESERVED_MB headroom keeps multi-worker
+# extraction and OCR pixmaps under budget on typical machines.
 PER_WORKER_MB = 500
 # RAM headroom (MiB) reserved for the OS, parent process, and page cache
 # before dividing the remainder among workers.
 RESERVED_MB = 1024
+# Conservative auto-worker ceiling when available RAM cannot be measured on the
+# current platform (e.g. psutil absent and native OS probes unavailable).
+UNKNOWN_MEMORY_WORKER_CAP = 2
 # Max pages per worker chunk. A 24-page academic PDF at ~220-400 MiB per
 # single-page run fits comfortably, but handing a worker 12+ dense pages
 # (OCR pixmaps + page geometry + decoded line dicts) stacks peak RSS
@@ -67,6 +83,57 @@ def chunk_list[T](items: list[T], num_chunks: int) -> list[list[T]]:
     return chunks
 
 
+def _windows_available_memory_mb() -> float | None:
+    """Return available physical RAM (MiB) on Windows via GlobalMemoryStatusEx."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+
+        class _MemoryStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return None
+        status = _MemoryStatusEx()
+        status.dwLength = ctypes.sizeof(_MemoryStatusEx)
+        if not windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return None
+        if status.ullAvailPhys <= 0:
+            return None
+        return float(status.ullAvailPhys) / (1024 * 1024)
+    except Exception:
+        return None
+
+
+def _proc_meminfo_available_mb() -> float | None:
+    """Return MemAvailable (MiB) from /proc/meminfo on Linux, or None."""
+    try:
+        with open("/proc/meminfo", encoding="ascii") as handle:
+            for line in handle:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        kb = int(parts[1])
+                        if kb > 0:
+                            return kb / 1024.0
+                    break
+    except Exception:
+        return None
+    return None
+
+
 def _available_memory_mb() -> float | None:
     """Return usable RAM (MiB) or None when it cannot be determined."""
     try:
@@ -75,12 +142,20 @@ def _available_memory_mb() -> float | None:
         return psutil.virtual_memory().available / (1024 * 1024)
     except Exception:
         pass
+    win_avail = _windows_available_memory_mb()
+    if win_avail is not None:
+        return win_avail
+    proc_avail = _proc_meminfo_available_mb()
+    if proc_avail is not None:
+        return proc_avail
     try:
         sysconf = getattr(os, "sysconf", None)
         if sysconf is None:
             return None
         pagesize = sysconf("SC_PAGE_SIZE")
         avail_pages = sysconf("SC_AVPHYS_PAGES")
+        if pagesize <= 0 or avail_pages <= 0:
+            return None
         return (pagesize * avail_pages) / (1024 * 1024)
     except Exception:
         return None
@@ -110,7 +185,8 @@ def resolve_worker_count(requested_workers: int | None, num_items: int) -> int:
 
     Returns:
         Effective worker count resolved within bounds [1, min(cpu_count, num_items, 8)],
-        further capped by available RAM for the auto (None) path. Explicit
+        further capped by available RAM for the auto (None) path (or by
+        UNKNOWN_MEMORY_WORKER_CAP when available RAM cannot be measured). Explicit
         --workers requests are honored as-is: callers who measured their box
         keep control, and tests pinning exact counts stay deterministic.
     """
@@ -124,6 +200,8 @@ def resolve_worker_count(requested_workers: int | None, num_items: int) -> int:
     mem_cap = memory_worker_cap()
     if mem_cap is not None:
         auto = min(auto, max(1, mem_cap))
+    else:
+        auto = min(auto, UNKNOWN_MEMORY_WORKER_CAP)
     return auto
 
 
@@ -132,9 +210,12 @@ def _dispatch_worker(
     pdf_path: Path,
     chunk: list[int],
     kwargs: dict[str, Any],
+    journal: Path | None,
+    cli_diagnostics: bool,
 ) -> list[tuple[int, str]]:
     """Top-level helper executed inside child worker processes."""
-    return worker_fn(pdf_path, chunk, **kwargs)
+    with use_artefact_journal(journal), cli_diagnostics_to_stderr(cli_diagnostics):
+        return worker_fn(pdf_path, chunk, **kwargs)
 
 
 def parallel_process_pages(
@@ -208,7 +289,14 @@ def parallel_process_pages(
 
     results = []
     with executor:
-        task_fn = partial(_dispatch_worker, worker_fn, pdf_path, kwargs=kwargs)
+        task_fn = partial(
+            _dispatch_worker,
+            worker_fn,
+            pdf_path,
+            kwargs=kwargs,
+            journal=current_artefact_journal(),
+            cli_diagnostics=CLI_DIAGNOSTICS.get(),
+        )
         try:
             futures = [executor.submit(task_fn, chunk) for chunk in chunks]
         except POOL_UNAVAILABLE_ERRORS:
@@ -235,4 +323,5 @@ __all__ = [
     "MAX_PAGES_PER_CHUNK",
     "PER_WORKER_MB",
     "RESERVED_MB",
+    "UNKNOWN_MEMORY_WORKER_CAP",
 ]

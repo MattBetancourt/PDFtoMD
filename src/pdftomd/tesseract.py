@@ -165,6 +165,59 @@ def _parse_tsv_word_data(tsv_text: str) -> dict[str, list[Any]]:
     return result
 
 
+DEFAULT_OMP_THREAD_LIMIT = "1"
+
+
+def _tesseract_subprocess_env() -> dict[str, str]:
+    """Build the subprocess environment for Tesseract, defaulting ``OMP_THREAD_LIMIT=1``.
+
+    Tesseract's OpenMP threads oversubscribe CPU cores under multi-worker OCR
+    and cause per-page timeouts. Respect an explicit non-empty
+    ``OMP_THREAD_LIMIT`` set by the caller without mutating ``os.environ``.
+    """
+    env = os.environ.copy()
+    if not env.get("OMP_THREAD_LIMIT", "").strip():
+        env["OMP_THREAD_LIMIT"] = DEFAULT_OMP_THREAD_LIMIT
+    return env
+
+
+def _run_tesseract(cmd: list[str], timeout: int, purpose: str) -> None:
+    """Run one tesseract process with the resolved command as ``cmd[0]``.
+
+    Raises:
+        OSError: If the command cannot be started.
+        TimeoutError: If the process exceeds ``timeout`` seconds.
+        RuntimeError: If tesseract exits nonzero.
+    """
+    try:
+        completed = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            env=_tesseract_subprocess_env(),
+            timeout=timeout or None,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError(
+            f"Tesseract {purpose} timed out after {timeout} seconds"
+        ) from exc
+    if completed.returncode != 0:
+        stderr_text = completed.stderr.decode("utf-8", errors="replace").strip()
+        if len(stderr_text) > 1000:
+            omitted = len(stderr_text) - 1000
+            stderr_snippet = (
+                f"{stderr_text[:500]}...[omitted {omitted} chars]..."
+                f"{stderr_text[-500:]}"
+            )
+        else:
+            stderr_snippet = stderr_text
+        raise RuntimeError(
+            f"Tesseract {purpose} failed (exit {completed.returncode}): {stderr_snippet}"
+        )
+
+
 def tesseract_recognition(
     image: Any,
     config: str | None = None,
@@ -192,33 +245,7 @@ def tesseract_recognition(
             "tessedit_create_tsv=1",
             "txt",
         ]
-        try:
-            completed = subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                timeout=timeout or None,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise TimeoutError(
-                f"Tesseract recognition timed out after {timeout} seconds"
-            ) from exc
-        if completed.returncode != 0:
-            stderr_text = completed.stderr.decode("utf-8", errors="replace").strip()
-            if len(stderr_text) > 1000:
-                omitted = len(stderr_text) - 1000
-                stderr_snippet = (
-                    f"{stderr_text[:500]}...[omitted {omitted} chars]..."
-                    f"{stderr_text[-500:]}"
-                )
-            else:
-                stderr_snippet = stderr_text
-            raise RuntimeError(
-                "Tesseract recognition failed "
-                f"(exit {completed.returncode}): {stderr_snippet}"
-            )
+        _run_tesseract(cmd, timeout, "recognition")
         txt_path = f"{output_base}.txt"
         tsv_path = f"{output_base}.tsv"
         if not os.path.exists(txt_path):
@@ -228,6 +255,32 @@ def tesseract_recognition(
             return txt, None
         tsv = Path(tsv_path).read_text(encoding="utf-8", errors="replace")
         return txt, _parse_tsv_word_data(tsv)
+
+
+def tesseract_orientation(image: Any, timeout: int = 60) -> str:
+    """Return tesseract's orientation and script detection (``--psm 0``) text.
+
+    Runs the command resolved for recognition, per call, with the arguments
+    pytesseract's ``image_to_osd`` uses; pytesseract's module-global command is
+    never changed.
+
+    Raises:
+        TesseractBinaryNotFound: If no tesseract executable can be resolved.
+        OSError: If the command cannot be started.
+        TimeoutError: If detection exceeds ``timeout`` seconds.
+        RuntimeError: If tesseract exits nonzero or writes no OSD output.
+    """
+    command = resolve_tesseract_command()
+    with tempfile.TemporaryDirectory(prefix="tess_") as workdir:
+        input_path = os.path.join(workdir, "input.png")
+        output_base = os.path.join(workdir, "output")
+        image.save(input_path, format="PNG")
+        cmd = [command, input_path, output_base, "-l", "osd", "--psm", "0"]
+        _run_tesseract(cmd, timeout, "orientation detection")
+        osd_path = f"{output_base}.osd"
+        if not os.path.exists(osd_path):
+            raise RuntimeError("Tesseract orientation detection produced no OSD output")
+        return Path(osd_path).read_text(encoding="utf-8", errors="replace")
 
 
 def tesseract_exception_types(
@@ -262,6 +315,7 @@ __all__ = [
     "_strip_surrounding_quotes",
     "tesseract_binary_version",
     "tesseract_exception_types",
+    "tesseract_orientation",
     "tesseract_recognition",
     "probe_ocr_backend",
 ]

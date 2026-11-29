@@ -50,7 +50,7 @@ from pdftomd.table_tracks import (
     track_column,
 )
 from pdftomd.track_runs import header_start
-from pdftomd.vector_grid import chart_signals, drawn_rules
+from pdftomd.vector_grid import chart_signals, page_drawn_rules
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence, Set
@@ -303,7 +303,10 @@ def _inside(inner: BBox, outer: BBox) -> bool:
     )
 
 
-def _covers_rule(rules: Sequence[Rule], x: float, top: float, bottom: float) -> bool:
+def _covers_rule_fallback(
+    rules: Sequence[Rule], x: float, top: float, bottom: float
+) -> bool:
+    """Exact fallback for non-finite rule or query coordinates."""
     reach = top
     for rule in sorted(rules, key=lambda r: r.bbox[1]):
         if (
@@ -315,6 +318,146 @@ def _covers_rule(rules: Sequence[Rule], x: float, top: float, bottom: float) -> 
             continue
         if rule.bbox[3] >= reach:
             reach = rule.bbox[3]
+    return reach >= bottom - _RULE_JOIN_PT
+
+
+class _VerticalRuleIndex:
+    """Reusable spatial index over vertical rules for ``_covers_rule`` queries.
+
+    Indexes vertical rules once by ``mid_x = (x0 + x1) / 2`` and lazily caches
+    merged vertical coverage chains per queried column coordinate ``x``.
+    Falls back to ``_covers_rule_fallback`` whenever any rule or query value is
+    non-finite, preserving bit-for-bit parity with the original linear scan.
+    """
+
+    __slots__ = (
+        "_chains_by_x",
+        "_fallback",
+        "_mid_xs",
+        "_raw_by_x",
+        "_rules",
+        "_v_segments",
+    )
+
+    def __init__(self, rules: Sequence[Rule]) -> None:
+        self._rules: Sequence[Rule] = rules
+        self._chains_by_x: dict[
+            float, tuple[tuple[float, ...], tuple[float, ...]] | None
+        ] = {}
+        self._raw_by_x: dict[float, tuple[tuple[float, float], ...]] = {}
+
+        v_segments: list[tuple[float, float, float]] = []
+        for rule in rules:
+            bbox = rule.bbox
+            if not (
+                math.isfinite(bbox[0])
+                and math.isfinite(bbox[1])
+                and math.isfinite(bbox[2])
+                and math.isfinite(bbox[3])
+            ):
+                self._fallback = True
+                self._mid_xs: tuple[float, ...] = ()
+                self._v_segments: tuple[tuple[float, float, float], ...] = ()
+                return
+            if rule.orientation == "v":
+                mid_x = (bbox[0] + bbox[2]) / 2
+                if not math.isfinite(mid_x):
+                    self._fallback = True
+                    self._mid_xs = ()
+                    self._v_segments = ()
+                    return
+                v_segments.append((mid_x, bbox[1], bbox[3]))
+
+        self._fallback = False
+        v_segments.sort(key=lambda seg: seg[0])
+        self._v_segments = tuple(v_segments)
+        self._mid_xs = tuple(seg[0] for seg in v_segments)
+
+    def _populate_x(
+        self, x: float
+    ) -> tuple[tuple[float, ...], tuple[float, ...]] | None:
+        # Widen bisect window by a ULP-safe margin, then filter with the exact
+        # original abs(mid_x - x) <= _RULE_JOIN_PT predicate.
+        margin = _RULE_JOIN_PT + max(1.0, abs(x)) * 1e-12
+        lo = bisect.bisect_left(self._mid_xs, x - margin)
+        hi = bisect.bisect_right(self._mid_xs, x + margin)
+        matched = [
+            (y0, y1)
+            for mid_x, y0, y1 in self._v_segments[lo:hi]
+            if abs(mid_x - x) <= _RULE_JOIN_PT
+        ]
+        matched.sort(key=lambda interval: interval[0])
+        if all(y0 <= y1 for y0, y1 in matched):
+            starts: list[float] = []
+            ends: list[float] = []
+            for y0, y1 in matched:
+                if ends and y0 <= ends[-1] + _RULE_JOIN_PT:
+                    if y1 > ends[-1]:
+                        ends[-1] = y1
+                else:
+                    starts.append(y0)
+                    ends.append(y1)
+            chains = (tuple(starts), tuple(ends))
+            self._chains_by_x[x] = chains
+            return chains
+        self._chains_by_x[x] = None
+        self._raw_by_x[x] = tuple(matched)
+        return None
+
+    def covers(self, x: float, top: float, bottom: float) -> bool:
+        """Return whether vertical rules at ``x`` cover ``[top, bottom]``."""
+        if self._fallback or not (
+            math.isfinite(x) and math.isfinite(top) and math.isfinite(bottom)
+        ):
+            return _covers_rule_fallback(self._rules, x, top, bottom)
+        if top >= bottom - _RULE_JOIN_PT:
+            return True
+        if x in self._chains_by_x:
+            chains = self._chains_by_x[x]
+        else:
+            chains = self._populate_x(x)
+        if chains is not None:
+            starts, ends = chains
+            idx = bisect.bisect_left(ends, top)
+            if idx < len(ends) and starts[idx] <= top + _RULE_JOIN_PT:
+                return ends[idx] >= bottom - _RULE_JOIN_PT
+            return False
+        reach = top
+        for y0, y1 in self._raw_by_x[x]:
+            if y0 > reach + _RULE_JOIN_PT:
+                break
+            if y1 >= reach:
+                reach = y1
+        return reach >= bottom - _RULE_JOIN_PT
+
+
+def _covers_rule(rules: Sequence[Rule], x: float, top: float, bottom: float) -> bool:
+    if not (math.isfinite(x) and math.isfinite(top) and math.isfinite(bottom)):
+        return _covers_rule_fallback(rules, x, top, bottom)
+    matched: list[tuple[float, float]] = []
+    for rule in rules:
+        bbox = rule.bbox
+        if not (
+            math.isfinite(bbox[0])
+            and math.isfinite(bbox[1])
+            and math.isfinite(bbox[2])
+            and math.isfinite(bbox[3])
+        ):
+            return _covers_rule_fallback(rules, x, top, bottom)
+        if (
+            rule.orientation == "v"
+            and abs((bbox[0] + bbox[2]) / 2 - x) <= _RULE_JOIN_PT
+        ):
+            matched.append((bbox[1], bbox[3]))
+    if top >= bottom - _RULE_JOIN_PT:
+        return True
+    matched.sort(key=lambda interval: interval[0])
+    reach = top
+    for y0, y1 in matched:
+        if y0 > reach + _RULE_JOIN_PT:
+            break
+        if y1 >= reach:
+            reach = y1
     return reach >= bottom - _RULE_JOIN_PT
 
 
@@ -403,25 +546,42 @@ def _straddles(word: Word, xs: Sequence[float], clearance: float) -> bool:
     )
 
 
-def _has_gutter(row: Sequence[Word], x: float) -> bool:
-    left = [word.bbox[2] for word in row if word.bbox[2] <= x]
-    right = [word.bbox[0] for word in row if word.bbox[0] >= x]
+def _has_gutter(
+    row: Sequence[Word], x: float, *, row_height: float | None = None
+) -> bool:
+    left_max: float | None = None
+    right_min: float | None = None
+    for word in row:
+        if word.bbox[2] <= x and (left_max is None or word.bbox[2] > left_max):
+            left_max = word.bbox[2]
+        if word.bbox[0] >= x and (right_min is None or word.bbox[0] < right_min):
+            right_min = word.bbox[0]
     # With no word on one side the empty strip is unbounded on that side.
-    if not left or not right:
+    if left_max is None or right_min is None:
         return True
-    height = statistics.median(word.bbox[3] - word.bbox[1] for word in row)
-    return min(right) - max(left) >= GUTTER_EM * height
+    height = (
+        statistics.median(word.bbox[3] - word.bbox[1] for word in row)
+        if row_height is None
+        else row_height
+    )
+    return right_min - left_max >= GUTTER_EM * height
 
 
-def _gutter_at(row: Sequence[Word], x: float) -> bool:
+def _gutter_at(
+    row: Sequence[Word], x: float, *, row_height: float | None = None
+) -> bool:
     """Whether no word crosses `x` and the inter-word gap meets the gutter floor."""
     if any(word.bbox[0] < x < word.bbox[2] for word in row):
         return False
-    return _has_gutter(row, x)
+    return _has_gutter(row, x, row_height=row_height)
 
 
 def _merged_homes(
-    visual_rows: Sequence[Sequence[Word]], xs: Sequence[float], rules: Sequence[Rule]
+    visual_rows: Sequence[Sequence[Word]],
+    xs: Sequence[float],
+    rules: Sequence[Rule],
+    *,
+    v_index: _VerticalRuleIndex | None = None,
 ) -> dict[int, int]:
     """Column homes for words a divider would split out of one piece.
 
@@ -437,14 +597,24 @@ def _merged_homes(
     of merged units are returned; every other word keeps `_column`.
     """
     homes: dict[int, int] = {}
+    interior_xs = xs[1:-1]
+    if not visual_rows or not interior_xs:
+        return homes
+    index = _VerticalRuleIndex(rules) if v_index is None else v_index
     for row in visual_rows:
         top = min(word.bbox[1] for word in row)
         bottom = max(word.bbox[3] for word in row)
-        dissolved = {
-            x
-            for x in xs[1:-1]
-            if not _covers_rule(rules, x, top, bottom) and not _gutter_at(row, x)
-        }
+        row_height: float | None = None
+        dissolved: set[float] = set()
+        for x in interior_xs:
+            if index.covers(x, top, bottom):
+                continue
+            if row_height is None:
+                row_height = statistics.median(
+                    word.bbox[3] - word.bbox[1] for word in row
+                )
+            if not _gutter_at(row, x, row_height=row_height):
+                dissolved.add(x)
         if not dissolved:
             continue
         for piece in split_row_cells(row):
@@ -697,9 +867,12 @@ def _subdivide_runs(
     (`match_track`), which are liteparse's ruled cells (LP L3745-L3795).
 
     ``occupied`` is the set of columns holding a word in the grid, or None
-    when the band is not a drawn row of a grid with an inner row rule. A band
-    is a drawn row when it holds at most one complete line: every piece
-    aligned to a drawn column and every occupied column covered. Liteparse
+    when the grid has no inner row rule. A band is a drawn row when it holds
+    at most one complete line: every piece aligned to a drawn column and every
+    occupied column covered. An open outer band, whose lower edge comes from
+    the vertical rules alone, is a row like any other: liteparse extends its
+    row boundaries to the perpendicular rules' extent and buckets every line
+    by those boundaries (LP L4267-L4300, L4439-L4447, L3675-L3686). Liteparse
     makes every band one row (LP L3673-L3686) and requires TABLE_MIN_COLUMNS = 3
     for normal tables. A band with fewer than TABLE_MIN_COLUMNS occupied columns
     holds parallel wrapped text or lists (control R8) rather than multi-track
@@ -1373,8 +1546,13 @@ def _hypothesis(
     count = len(xs) - 1
     wrap_only: set[int] = set()
     spans: list[tuple[float, float]] = list(itertools.pairwise(xs))
+    v_index = (
+        _VerticalRuleIndex(rules)
+        if ruled or (seeded is None and not single_column)
+        else None
+    )
     homes = (
-        _merged_homes(visual_rows, xs, rules)
+        _merged_homes(visual_rows, xs, rules, v_index=v_index)
         if seeded is None and not single_column
         else {}
     )
@@ -1429,12 +1607,19 @@ def _hypothesis(
             clearance = TABLE_TRACK_TOLERANCE_PT
             if any(_straddles(word, xs, clearance) for word in words):
                 return failed("split_word")
-    if ruled:
+    if ruled and v_index is not None and len(xs) > 2:
+        interior_xs = xs[1:-1]
         for row in visual_rows:
-            for x in xs[1:-1]:
-                if not _has_gutter(row, x) and not _covers_rule(
-                    rules, x, min(w.bbox[1] for w in row), max(w.bbox[3] for w in row)
-                ):
+            row_height = statistics.median(w.bbox[3] - w.bbox[1] for w in row)
+            row_top: float | None = None
+            row_bottom: float | None = None
+            for x in interior_xs:
+                if _has_gutter(row, x, row_height=row_height):
+                    continue
+                if row_top is None or row_bottom is None:
+                    row_top = min(w.bbox[1] for w in row)
+                    row_bottom = max(w.bbox[3] for w in row)
+                if not v_index.covers(x, row_top, row_bottom):
                     return failed("no_gutter")
     # Collinear cell edges can form one full-width barrier. These separate
     # bands inside the vertical extent; they need not be outer frame edges.
@@ -1532,7 +1717,7 @@ def _hypothesis(
             above_bottom: float | None = None
             runs: list[list[Word]] = []
             for run_rows, run_top, run_bottom in _subdivide_runs(
-                band, xs, rules, occupied if row_ruled and drawn else None
+                band, xs, rules, occupied if row_ruled else None
             ):
                 run = [word for row in run_rows for word in row]
                 runs.append(run)
@@ -1668,8 +1853,9 @@ def _hypothesis(
         if any(row[col] for row in cell_words)
         or (
             ruled
+            and v_index is not None
             and all(
-                _covers_rule(rules, edge, extent_top, extent_bottom)
+                v_index.covers(edge, extent_top, extent_bottom)
                 for edge in (xs[col], xs[col + 1])
             )
         )
@@ -1721,15 +1907,17 @@ def _hypothesis(
     if ruled:
         stat_cols = list(kept)
         while (
-            len(stat_cols) > 2
+            v_index is not None
+            and len(stat_cols) > 2
             and not any(row[stat_cols[0]] for row in cell_words)
-            and _covers_rule(rules, xs[stat_cols[0]], extent_top, extent_bottom)
+            and v_index.covers(xs[stat_cols[0]], extent_top, extent_bottom)
         ):
             stat_cols.pop(0)
         while (
-            len(stat_cols) > 2
+            v_index is not None
+            and len(stat_cols) > 2
             and not any(row[stat_cols[-1]] for row in cell_words)
-            and _covers_rule(rules, xs[stat_cols[-1] + 1], extent_top, extent_bottom)
+            and v_index.covers(xs[stat_cols[-1] + 1], extent_top, extent_bottom)
         ):
             stat_cols.pop()
         # A spanned cell excuses itself only when the head of its merged run
@@ -1832,7 +2020,7 @@ def _region_rules(region: Region, geometry: PageGeometry) -> tuple[Rule, ...]:
     """Phase 1 of `_hypothesis`: visible drawn rules in `region`, header frames out."""
     rules = tuple(
         rule
-        for rule in drawn_rules(geometry.paths)
+        for rule in page_drawn_rules(geometry)
         if rule.visible
         and all(math.isfinite(value) for value in rule.bbox)
         and rule.bbox[0] <= region.bbox[2]

@@ -11,7 +11,7 @@ from pdftomd.quality import is_tabular_page
 from pdftomd.stderr_warnings import emit_warning
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Collection, Sequence
     from pathlib import Path
 
     from pypdf import PdfReader
@@ -213,6 +213,7 @@ def build_extraction_assessment(document: Any, metadata: dict[str, str]) -> Asse
     tabular_pages_needing_visual_verification: list[int] = []
     image_only_pages: list[int] = []
     low_text_pages: list[int] = []
+    blank_pages: list[int] = []  # internal: feeds the verdict, not returned
     assessment_failed_pages: list[int] = []
     unmapped_glyph_pages: list[int] = []
     page_count = 0
@@ -263,6 +264,8 @@ def build_extraction_assessment(document: Any, metadata: dict[str, str]) -> Asse
                 image_only_pages.append(page_number)
             elif 0 < char_count < 50:
                 low_text_pages.append(page_number)
+            elif char_count == 0 and not has_images and not image_info_failed:
+                blank_pages.append(page_number)
 
             blocks = page.get_text("blocks") or []
             line_bboxes = [(b[0], b[1], b[2], b[3]) for b in blocks if len(b) >= 4]
@@ -307,11 +310,13 @@ def build_extraction_assessment(document: Any, metadata: dict[str, str]) -> Asse
         "assessment_failed_pages": assessment_failed_pages,
         "type3_fonts": type3_fonts,
     }
-    assessment["routing"] = classify_pdf(assessment)
+    assessment["routing"] = classify_pdf(assessment, blank_pages=blank_pages)
     return assessment
 
 
-def classify_pdf(assessment: Assessment | dict[str, Any]) -> RoutingVerdict:
+def classify_pdf(
+    assessment: Assessment | dict[str, Any], *, blank_pages: Collection[int] = ()
+) -> RoutingVerdict:
     """Return a single routing verdict from an extraction assessment.
 
     Collapses the per-signal page lists into one document-level verdict an
@@ -325,15 +330,25 @@ def classify_pdf(assessment: Assessment | dict[str, Any]) -> RoutingVerdict:
     ``assessment_failed_pages``); ``tabular_pages_needing_visual_verification``
     only appends a reason on an otherwise ``text_based`` verdict.
 
+    A blank page (``blank_pages``: neither text nor images, found by
+    successful inspection) is left out
+    of the verdict: it is not flagged and does not count as a page, so an
+    image-only scan with a blank back page is ``needs_ocr``, not
+    ``mixed``. A page also flagged by an OCR signal is not blank. A
+    document of only blank pages is ``text_based``.
+
     ``confidence`` is 1.0 when the verdict is unanimous: either every
     page is clean (``text_based``) or every page needs OCR
-    (``needs_ocr``). For ``mixed`` it is the share of clean pages,
-    ``round(1.0 - len(pages_needing_ocr) / page_count, 2)``.
+    (``needs_ocr``). For ``mixed`` it is the share of clean pages among
+    the non-blank pages,
+    ``round(1.0 - len(pages_needing_ocr) / verdict_pages, 2)``.
 
     Args:
         assessment: Mapping with the page lists produced by
             :func:`build_extraction_assessment` (missing keys default
             to empty).
+        blank_pages: 1-indexed pages with neither text nor images, left
+            out of the verdict. Not part of the assessment mapping.
 
     Returns:
         dict[str, Any]: Mapping with ``verdict`` (``text_based``,
@@ -355,7 +370,8 @@ def classify_pdf(assessment: Assessment | dict[str, Any]) -> RoutingVerdict:
             ocr_pages.update(flagged)
             reasons.append(key)
     flagged_tabular = assessment.get("tabular_pages_needing_visual_verification") or []
-    total_pages = assessment.get("page_count", 0) or 0
+    blank = set(blank_pages) - ocr_pages
+    total_pages = (assessment.get("page_count", 0) or 0) - len(blank)
     pages_needing_ocr = sorted(ocr_pages)
     if not pages_needing_ocr:
         verdict = "text_based"
@@ -375,6 +391,20 @@ def classify_pdf(assessment: Assessment | dict[str, Any]) -> RoutingVerdict:
         "confidence": confidence,
         "reasons": reasons,
     }
+
+
+def require_unlocked_pdf(pdf_path: Path, metadata: dict[str, Any]) -> None:
+    """Refuse a PDF whose content is locked behind a user password.
+
+    Args:
+        pdf_path: The document, named in the error message.
+        metadata: A ``get_pdf_metadata`` result (``assess=False`` suffices).
+
+    Raises:
+        RuntimeError: If the page count is unavailable or ``needs_password``.
+    """
+    if metadata["page_count"] is None or metadata["needs_password"]:
+        raise RuntimeError(f"PDF is password-protected: {pdf_path}. Decrypt it first.")
 
 
 def get_pdf_metadata(pdf_path: Path, *, assess: bool = True) -> dict[str, Any]:
@@ -536,6 +566,7 @@ __all__ = [
     "format_pages",
     "parse_page_range",
     "selected_page_numbers",
+    "require_unlocked_pdf",
     "legacy_dvi_dvips_indicators",
     "build_extraction_assessment",
     "classify_pdf",

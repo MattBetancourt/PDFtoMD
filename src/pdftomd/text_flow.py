@@ -22,7 +22,9 @@ import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal
 
+from pdftomd.contents_page import is_rotated_direction, page_is_contents
 from pdftomd.geometry import bbox_union
+from pdftomd.layout import group_items_rows_row_major
 from pdftomd.layout_cuts import GUTTER_TOLERANCE_PT
 from pdftomd.page_model import (
     FlowAtomic,
@@ -291,12 +293,48 @@ def build_forest(analysis: PageAnalysis) -> Forest | None:
     )
 
 
+def _is_contents_page(analysis: PageAnalysis) -> bool:
+    """Return whether the page's unrotated visual rows form a contents page.
+
+    A right-aligned page number is usually its own source line, so the source
+    lines are grouped into whole visual rows (the peer's ``projected_lines``)
+    and each row is joined left to right before detection.
+    """
+    directions = {line.id: line.direction for line in analysis.geometry.lines}
+    items = [
+        {"bbox": line.bbox, "text": line.text}
+        for line in analysis.text.lines
+        if not is_rotated_direction(directions.get(line.id, (1.0, 0.0)))
+    ]
+    return page_is_contents(
+        [
+            " ".join(str(item["text"]) for item in row)
+            for row in group_items_rows_row_major(items)
+        ]
+    )
+
+
 def _projected_occurrences(
     analysis: PageAnalysis,
     leaves: Sequence[RegionResult],
     positions: dict[int, int],
 ) -> frozenset[int]:
-    """Retain owned runs only where the existing atomic heading path is unused."""
+    """Project row-text leaves into the flow, except on a contents page.
+
+    A ``row_text`` leaf without a table enters the reading-order flow, so
+    side-by-side short columns or cards read column by column rather than row
+    by row. On a contents page (liteparse ``page_is_toc``, see
+    :func:`pdftomd.contents_page.page_is_contents`) the earlier rule
+    applies: only aligned blocks the atomic heading path does not use enter the
+    flow, and other rows stay atomic.
+    """
+    candidates = frozenset(
+        occurrence
+        for occurrence, result in enumerate(leaves)
+        if result.interpretation == "row_text" and result.table is None
+    )
+    if not candidates or not _is_contents_page(analysis):
+        return candidates
     index = build_flow_index(analysis)
     projected: set[int] = set()
     for occurrence, result in enumerate(leaves):

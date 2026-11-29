@@ -19,10 +19,18 @@ shares.
 
 from __future__ import annotations
 
+import dataclasses
 import itertools
 import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
+
+from pdftomd.banded_tables import (
+    BandedSpan,
+    BandedWord,
+    split_span_at_gutters,
+)
+from pdftomd.track_runs import header_start, nearest_column, table_runs
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -130,6 +138,76 @@ def split_row_cells(row: Sequence[Word]) -> tuple[tuple[Word, ...], ...]:
     return tuple(tuple(cell) for cell in cells)
 
 
+def _gutter_starts(row: Sequence[Word]) -> set[int]:
+    """Ids of the words that open a gutter piece inside their MuPDF span.
+
+    Liteparse splits each PDFium run at its internal gutters before it reads
+    the run's column evidence (`banded_tables.split_span_at_gutters`, ported
+    whole with its guards; LP L100-L207). The nearest run in our model is the
+    MuPDF span (`Word.span_runs`), which can hold several text operators, and
+    so several cells, of one font. A span's words are those wholly inside it;
+    its text is the run text of every word touching it, so a word that
+    crosses into another span fails the verified-words guard and the span
+    stays whole. A word without recorded runs is in no span.
+    """
+    touching: dict[int, list[tuple[Word, str]]] = {}
+    for word in row:
+        for span_id, text, _char_ids in word.span_runs:
+            touching.setdefault(span_id, []).append((word, text))
+    starts: set[int] = set()
+    for span_id, runs in touching.items():
+        runs.sort(key=lambda run: (run[0].bbox[0], run[0].id))
+        words = [word for word, _text in runs]
+        x0 = min(word.bbox[0] for word in words)
+        span = BandedSpan(
+            text=" ".join(text for _word, text in runs),
+            x=x0,
+            width=max(word.bbox[2] for word in words) - x0,
+            height=max(w.bbox[3] for w in words) - min(w.bbox[1] for w in words),
+            font=words[0].size,
+            words=tuple(
+                BandedWord(
+                    text=text,
+                    x=word.bbox[0],
+                    width=word.bbox[2] - word.bbox[0],
+                    ids=(word.id,),
+                )
+                for word, text in runs
+                if all(run[0] == span_id for run in word.span_runs)
+            ),
+        )
+        pieces = split_span_at_gutters(span)
+        if len(pieces) >= 2:
+            starts.update(piece.words[0].ids[0] for piece in pieces[1:])
+    return starts
+
+
+def _row_pieces(row: Sequence[Word]) -> tuple[tuple[Word, ...], ...]:
+    """A borderless row's pieces: its cells, split again at in-span gutters.
+
+    Each `split_row_cells` cell breaks once more before every word that opens
+    a gutter piece of its MuPDF span (`_gutter_starts`), so a span holding
+    several cells behind gutters narrower than the cell gap still gives one
+    piece per cell. Pieces only split cells; they never join them. Only track
+    assignment (`assign_tracks`) reads them: track seeding keeps
+    `split_row_cells`, so the pieces place cells on tracks the rows already
+    witness and never add a column (a departure from liteparse, whose raw
+    track pass also reads gutter pieces; the source-built control is a
+    numbered contents list whose number-to-title gutter would otherwise seed
+    a third column). Ruled grids keep `split_row_cells`: a drawn cell is its
+    own boundary.
+    """
+    starts = _gutter_starts(row)
+    pieces: list[list[Word]] = []
+    for cell in split_row_cells(row):
+        pieces.append([cell[0]])
+        for word in cell[1:]:
+            if word.id in starts:
+                pieces.append([])
+            pieces[-1].append(word)
+    return tuple(tuple(piece) for piece in pieces)
+
+
 def cell_span(cell: Sequence[Word]) -> tuple[float, float]:
     return (min(w.bbox[0] for w in cell), max(w.bbox[2] for w in cell))
 
@@ -233,6 +311,54 @@ def _strong_body(
     return None
 
 
+def _inferred_seed(
+    visual_rows: Sequence[Sequence[Word]], two_row: bool
+) -> _Tracks | None:
+    """The inferred pass's tracks seeded at the first row (see `seed_tracks`)."""
+    seed = split_row_cells(visual_rows[0])
+    tracks = _raw_item_tracks(visual_rows)
+    font = _dominant_size(visual_rows[0])
+    floor = max(font * TABLE_MIN_TRACK_GAP_FONT_MULT, TABLE_MIN_TRACK_GAP_FLOOR_PT)
+    body = (
+        _strong_body(visual_rows, tracks, two_row)
+        if len(tracks) >= TABLE_MIN_COLUMNS
+        and len(tracks) > len(seed)
+        and min(b - a for a, b in itertools.pairwise(tracks)) >= floor
+        else None
+    )
+    if body is None:
+        return None
+    ranges = tuple((t, t) for t in tracks)
+    edge = tracks[-1] + _TRACKS_RIGHT_SLACK_PT
+    return _Tracks(tracks, ranges, True, body, edge)
+
+
+def _absorbed_lead(visual_rows: Sequence[Sequence[Word]], two_row: bool) -> int:
+    """Rows above the seed that liteparse's scan absorbs as a header.
+
+    Liteparse's scan tries each line as a seed, inferred pass then normal
+    pass, and only a run of two or more rows stands (LP L1786-L1806,
+    L1452-L1455); a run seeded below the first line absorbs the lines above
+    it by its header walk. When the scan (`track_runs.table_runs`) seeds the
+    region's first run below the first row and absorbs every row above it,
+    those rows lead the table and the run's body row is the seed. This
+    applies only where the normal pass would otherwise seed its tracks from
+    that absorbed first row (one of `TABLE_MIN_COLUMNS` or more cells); a
+    region whose first row cannot seed keeps its result. Zero otherwise, and
+    on the two-row pass, which runs the inferred pass alone.
+    """
+    if (
+        two_row
+        or len(visual_rows) < 2
+        or len(split_row_cells(visual_rows[0])) < TABLE_MIN_COLUMNS
+    ):
+        return 0
+    runs = table_runs(visual_rows)
+    if not runs or runs[0].start != 0:
+        return 0
+    return runs[0].body
+
+
 def seed_tracks(
     visual_rows: Sequence[Sequence[Word]], inferred: bool, two_row: bool
 ) -> _Tracks | None:
@@ -258,20 +384,13 @@ def seed_tracks(
     """
     seed = split_row_cells(visual_rows[0])
     if inferred:
-        tracks = _raw_item_tracks(visual_rows)
-        font = _dominant_size(visual_rows[0])
-        floor = max(font * TABLE_MIN_TRACK_GAP_FONT_MULT, TABLE_MIN_TRACK_GAP_FLOOR_PT)
-        body = (
-            _strong_body(visual_rows, tracks, two_row)
-            if len(tracks) >= TABLE_MIN_COLUMNS
-            and len(tracks) > len(seed)
-            and min(b - a for a, b in itertools.pairwise(tracks)) >= floor
-            else None
-        )
-        if body is not None:
-            ranges = tuple((t, t) for t in tracks)
-            edge = tracks[-1] + _TRACKS_RIGHT_SLACK_PT
-            return _Tracks(tracks, ranges, True, body, edge)
+        found = _inferred_seed(visual_rows, two_row)
+        if found is not None:
+            return found
+        lead = _absorbed_lead(visual_rows, two_row)
+        found = seed_tracks(visual_rows[lead:], True, False) if lead else None
+        if found is not None:
+            return dataclasses.replace(found, body=found.body + lead)
     if two_row or len(seed) < TABLE_MIN_COLUMNS:
         return None
     spans = tuple(cell_span(cell) for cell in seed)
@@ -514,6 +633,45 @@ def _recovered_header(cells: list[_Cell], tracks: Sequence[float]) -> list[_Cell
     return cells
 
 
+def _place_row(
+    index: int,
+    cells: list[_Cell],
+    visual_rows: Sequence[Sequence[Word]],
+    seed: _Tracks,
+) -> list[tuple[int, tuple[Word, ...]]] | AbstentionReason | HeaderMisaligned:
+    """One row's cells on the seed's tracks, by the row's place in the run.
+
+    A header row (above the body row) maps each cell to its matched track,
+    or to its nearest column when the header walk keeps it
+    (`track_runs.header_start`, `track_runs.nearest_column`); an unmatched
+    cell leaves the row unconsumed (`HeaderMisaligned`). A body row takes
+    `_pieces_to_tracks` on the inferred pass (`row_overlap` when it cannot be
+    assigned) and `_normal_row` on the normal pass.
+    """
+    if index < seed.body:
+        if index == seed.body - 1:
+            cells = _recovered_header(cells, seed.tracks)
+        mapping = [match_track(x0, x1, seed.ranges) for _, x0, x1 in cells]
+        if (
+            None in mapping
+            and header_start(visual_rows, seed.body, seed.ranges) <= index
+        ):
+            # The header walk kept this row by pdf-inspector's nearest
+            # column (`track_runs.nearest_column`); its cells go there.
+            mapping = [nearest_column(x0, seed.tracks) for _, x0, _x1 in cells]
+        if None in mapping:
+            return HeaderMisaligned(index)
+        return [
+            (track, cell[0])
+            for track, cell in zip(mapping, cells, strict=True)
+            if track is not None
+        ]
+    if seed.inferred:
+        placed = _pieces_to_tracks(cells, seed.tracks)
+        return "row_overlap" if placed is None else placed
+    return _normal_row(cells, seed)
+
+
 def assign_tracks(
     visual_rows: Sequence[Sequence[Word]], seed: _Tracks
 ) -> tuple[dict[int, int], set[int]] | AbstentionReason | HeaderMisaligned:
@@ -522,9 +680,12 @@ def assign_tracks(
     A line wholly right of the tracks after the body row is another page
     column, which liteparse steps over (LP L1123-L1127, L1270-L1277); a
     region-local table cannot leave it out, so it is unconsumed
-    (`split_word`). Inferred-pass rows above the strong row stay grid rows;
-    each of their cells goes to its matched track, as liteparse's absorption
-    maps them (L1554-L1588), and an unmatched cell is unconsumed
+    (`split_word`). Rows above the body row (the inferred pass's strong row,
+    or a seed below absorbed header rows) stay grid rows; each of their
+    cells goes to its matched track, as liteparse's absorption maps them
+    (L1554-L1588). When a cell is unmatched but the header walk keeps the
+    row by pdf-inspector's nearest column (`track_runs.header_start`), every
+    cell goes to its `nearest_column`; otherwise the row is unconsumed
     (`HeaderMisaligned`, which the caller may resolve by a header stop). As in
     that absorption (L1488-L1508), the row directly above the strong row, with
     fewer cells than tracks, first splits its straddling cells at the tracks
@@ -536,7 +697,11 @@ def assign_tracks(
     wrap: liteparse ends the run at any one-cell line past wrap pitch
     (L1349-L1393), and the frozen control
     `test_sparse_borderless_table_of_single_span_rows_yields_a_grid` keeps
-    only a one-column cell as its own row.
+    only a one-column cell as its own row. Every row's cells are its gutter
+    pieces (`_row_pieces`), so a span holding several cells places one piece
+    per track. A row whose pieces cannot be placed, or outnumber the tracks,
+    is placed again with plain `split_row_cells` cells, as before the pieces
+    existed: pieces only re-place cells onto tracks the rows witness.
     """
     tol = TABLE_TRACK_TOLERANCE_PT
     col_of: dict[int, int] = {}
@@ -544,26 +709,20 @@ def assign_tracks(
     for index, row in enumerate(visual_rows):
         if index > seed.body and min(w.bbox[0] for w in row) > seed.right_edge:
             return "split_word"
-        cells = [(cell, *cell_span(cell)) for cell in split_row_cells(row)]
-        placed: list[tuple[int, tuple[Word, ...]]] | AbstentionReason | None
-        if seed.inferred and index < seed.body:
-            if index == seed.body - 1:
-                cells = _recovered_header(cells, seed.tracks)
-            mapping = [match_track(x0, x1, seed.ranges) for _, x0, x1 in cells]
-            if None in mapping:
-                return HeaderMisaligned(index)
-            placed = [
-                (track, cell[0])
-                for track, cell in zip(mapping, cells, strict=True)
-                if track is not None
-            ]
-        elif seed.inferred:
-            placed = _pieces_to_tracks(cells, seed.tracks)
-            if placed is None:
-                return "row_overlap"
-        else:
-            placed = _normal_row(cells, seed)
-        if isinstance(placed, str):
+        pieces = _row_pieces(row)
+        plain = split_row_cells(row)
+        attempts = [pieces] if pieces == plain else [pieces, plain]
+        for attempt, row_cells in enumerate(attempts):
+            cells = [(cell, *cell_span(cell)) for cell in row_cells]
+            placed = _place_row(index, cells, visual_rows, seed)
+            if attempt + 1 == len(attempts):
+                break
+            if not (
+                isinstance(placed, (str, HeaderMisaligned))
+                or len(cells) > len(seed.tracks)
+            ):
+                break
+        if isinstance(placed, (str, HeaderMisaligned)):
             return placed
         for track, words in placed:
             for word in words:

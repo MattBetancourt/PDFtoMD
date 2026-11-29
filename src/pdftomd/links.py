@@ -1,3 +1,13 @@
+# MODIFIED / ADAPTED SOURCE NOTICE
+# Selected mechanisms translated and modified from liteparse 2.16.0
+# (Apache-2.0), commit 9f17a9d979a82eaeae5ab9e8f23fb160ed5d1b8e.
+# Upstream source under crates/liteparse/src/:
+# extract.rs
+# Changes: Rust-to-Python translation; adaptation to PDFtoMD's local
+# PyMuPDF geometry, region and text models, with local guards.
+# This public port also renames the Python package to pdftomd.
+# See THIRD_PARTY_NOTICES.md for provenance and the complete license.
+
 """Annotation geometry, original-glyph ownership and late inline serialization."""
 
 from __future__ import annotations

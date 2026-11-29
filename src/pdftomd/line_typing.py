@@ -28,8 +28,8 @@ if TYPE_CHECKING:
         Word,
     )
 
-# Math font families, as ``glyphs.decode_math_char`` decodes them, plus any
-# font named for math.
+# Math font families (Computer Modern math, AMS math and TeX CM maths symbol
+# fonts), plus any font named for math.
 _MATH_FONT_PARTS: Final = (
     "cmmi",
     "cmsy",

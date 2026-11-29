@@ -36,14 +36,23 @@ from pdftomd.heading_sequences import (
     sequence_numbering,
     x_bucket,
 )
-from pdftomd.heading_veto import is_diagram_caption, is_vetoed_heading
+from pdftomd.heading_veto import (
+    is_diagram_caption,
+    is_structural_line,
+    is_vetoed_heading,
+)
 from pdftomd.links import (
     join_inline,
     joined_inline,
     strip_inline,
     word_inline,
 )
-from pdftomd.page_model import FlowAtomic, InlineText, SequenceHeading
+from pdftomd.page_model import (
+    FlowAtomic,
+    InlineText,
+    SequenceHeading,
+    SidebarHeading,
+)
 from pdftomd.paragraphs import (
     SIZE_MISMATCH_PT,
     ParagraphLine,
@@ -75,6 +84,7 @@ if TYPE_CHECKING:
         DocumentFontStats,
         FlowLayout,
         PageAnalysis,
+        RegionResult,
         Span,
         Word,
     )
@@ -88,11 +98,15 @@ _TIER_TOLERANCE_PT: Final = 0.5
 _BODY_TIER_RATIO: Final = 0.2
 _MAX_HEADING_LEVEL: Final = 6
 _MERGE_MAX_WORDS: Final = 20
-# pdf-inspector pi_analysis.rs L774-L783: the bold-band lower bound.
+# pdf-inspector analysis.rs L774-L783: the bold-band lower bound (1.05 x body).
 _BOLD_BAND_RATIO: Final = 1.05
 # pdf-inspector preprocess.rs L97-L128: a heading line joins its continuation
 # only while the baseline pitch stays under 1.6x the font size.
 _HEADING_JOIN_GAP_FACTOR: Final = 1.6
+# pdf-inspector analysis.rs L797-L801: four tiers at most, and an unmatched
+# line at 1.5 x body or more takes the level after the last tier.
+_PEER_MAX_TIERS: Final = 4
+_PEER_UNMATCHED_LEVEL_RATIO: Final = 1.5
 _SEQUENCE_DENSITY_CAP: Final = 0.20
 # pdf-inspector layout.rs L2962-L3080 (``group_single_column``) and L2922-L2958
 # (``should_use_y_sorting``): the line baseline window, split rules and sort test.
@@ -187,6 +201,13 @@ _DECIMAL_LIST_RE: Final = re.compile(r"^[0-9]{1,3}[.)]\s+")
 _ORDERED_MARKER_RE: Final = re.compile(
     r"^(?:\(([A-Za-z]+)\)|([A-Za-z]{1,7})[.)])\s+(\S.*)$", re.DOTALL
 )
+_BARE_CAPTION_ANCHOR_RE: Final = re.compile(
+    r"^(?:figure|figures|fig\.?|diagram|table|tables|tab\.?|chart|plate|photo|scheme|listing|algorithm)"
+    r"\s+(?:\d+[a-z]?|(?-i:[IVXLC]+))\.?$",
+    re.IGNORECASE,
+)
+_CAPTION_CELL_MIN_EXTENT_PT: Final = 8.0
+_CAPTION_CELL_TOLERANCE_PT: Final = 2.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,6 +301,7 @@ class _Candidate:
     assembled_row: bool = False
     in_chart: bool = False
     inline: InlineText = InlineText()
+    axis_size: float = 0.0
 
 
 def _fragment_spans(index: FlowIndex, words: Sequence[Word]) -> list[Span]:
@@ -461,6 +483,18 @@ def _paragraph_line(
     )
 
 
+def _fragment_axis_size(index: FlowIndex, words: Sequence[Word], size: float) -> float:
+    """The fragment's character-weighted larger-axis size, or ``size`` without ink."""
+    sizes: dict[float, int] = {}
+    for word in words:
+        for char_id in word.char_ids:
+            char = index.chars[char_id]
+            if char.text.strip():
+                axis = round(index.spans[char.span_id].axis_size, 2)
+                sizes[axis] = sizes.get(axis, 0) + len(char.text)
+    return max(sizes, key=lambda axis: (sizes[axis], axis)) if sizes else size
+
+
 def _ascii_prefix(text: str, prefix: str) -> bool:
     head = text[: len(prefix)]
     return head.isascii() and head.lower() == prefix.lower()
@@ -498,6 +532,139 @@ def _is_attribution(text: str) -> bool:
     """Port liteparse ``is_attribution_line`` (headings.rs L119-L143)."""
     stripped = text.lstrip()
     return any(_ascii_prefix(stripped, prefix) for prefix in _ATTRIBUTION_PREFIXES)
+
+
+def _row_text(index: FlowIndex, row: Sequence[int]) -> str:
+    return " ".join(
+        index.words[word_id].staged_text or index.words[word_id].text
+        for word_id in row
+        if word_id in index.words
+    )
+
+
+def _is_bare_caption_anchor_row(index: FlowIndex, row: Sequence[int]) -> bool:
+    raw = _row_text(index, row)
+    if not (is_diagram_caption(raw) or _is_caption(raw)):
+        return False
+    return _BARE_CAPTION_ANCHOR_RE.fullmatch(raw.strip()) is not None
+
+
+def _row_bbox(index: FlowIndex, row: Sequence[int]) -> BBox:
+    words = [index.words[word_id] for word_id in row if word_id in index.words]
+    return (
+        min(word.bbox[0] for word in words),
+        min(word.bbox[1] for word in words),
+        max(word.bbox[2] for word in words),
+        max(word.bbox[3] for word in words),
+    )
+
+
+def _owner_filled_frame(index: FlowIndex, candidate: _Candidate) -> RegionResult | None:
+    occurrences = {occurrence for occurrence, _ in candidate.members}
+    if len(occurrences) != 1:
+        return None
+    occurrence = next(iter(occurrences))
+    if not 0 <= occurrence < len(index.leaves):
+        return None
+    owner = index.leaves[occurrence]
+    if (owner.region.kind, owner.interpretation) != ("ruled_frame", "prose"):
+        return None
+    if "filled_cells" not in owner.region.evidence:
+        return None
+    return owner
+
+
+def _filled_rects_for_box(analysis: PageAnalysis, box: BBox) -> list[BBox]:
+    rects: list[BBox] = []
+    for path in analysis.geometry.paths:
+        if path.fill is None:
+            continue
+        x0, y0, x1, y1 = path.bbox
+        if (x1 - x0) < _CAPTION_CELL_MIN_EXTENT_PT or (
+            y1 - y0
+        ) < _CAPTION_CELL_MIN_EXTENT_PT:
+            continue
+        if (
+            x1 <= box[0] - _CAPTION_CELL_TOLERANCE_PT
+            or x0 >= box[2] + _CAPTION_CELL_TOLERANCE_PT
+        ):
+            continue
+        if (
+            y1 <= box[1] - _CAPTION_CELL_TOLERANCE_PT
+            or y0 >= box[3] + _CAPTION_CELL_TOLERANCE_PT
+        ):
+            continue
+        rects.append((x0, y0, x1, y1))
+    return rects
+
+
+def _row_inside_rect(
+    row_box: BBox, rect: BBox, tol: float = _CAPTION_CELL_TOLERANCE_PT
+) -> bool:
+    return (
+        row_box[0] >= rect[0] - tol
+        and row_box[1] >= rect[1] - tol
+        and row_box[2] <= rect[2] + tol
+        and row_box[3] <= rect[3] + tol
+    )
+
+
+def _frame_has_body_prose_row(
+    index: FlowIndex, owner: RegionResult, base_size: float
+) -> bool:
+    for row in owner.text_rows:
+        if not row:
+            continue
+        words = [index.words[word_id] for word_id in row if word_id in index.words]
+        spans = _fragment_spans(index, words)
+        if not spans:
+            continue
+        non_bold = all(not is_bold_font(span.font, span.flags) for span in spans)
+        avg_size = sum(span.size for span in spans) / len(spans)
+        if (
+            non_bold
+            and avg_size >= _PEER_BODY_FLOOR * base_size
+            and any(char.isalpha() for char in _row_text(index, row))
+        ):
+            return True
+    return False
+
+
+def _is_framed_caption_companion(
+    analysis: PageAnalysis,
+    index: FlowIndex,
+    candidate: _Candidate,
+    base_size: float,
+) -> bool:
+    """Whether ``candidate`` is a bold caption companion in a multi-cell filled frame.
+
+    Matches a visual fragment owned by a single ``ruled_frame/prose`` leaf with
+    ``filled_cells`` that contains zero regular-weight body-sized
+    (``>= 0.95 * base_size``) prose rows with at least one alphabetic word and
+    has a bare caption anchor row (roman-numeral anchors are uppercase-only)
+    enclosed in a distinct filled cell to the left overlapping the candidate's
+    vertical band.
+    """
+    owner = _owner_filled_frame(index, candidate)
+    if owner is None or _frame_has_body_prose_row(index, owner, base_size):
+        return False
+    fills = _filled_rects_for_box(analysis, owner.region.bbox)
+    cand_y0, cand_y1 = candidate.bbox[1], candidate.bbox[3]
+    for row in owner.text_rows:
+        if not row or not _is_bare_caption_anchor_row(index, row):
+            continue
+        rbox = _row_bbox(index, row)
+        if rbox[2] > candidate.bbox[0]:
+            continue
+        for rect in fills:
+            if (
+                _row_inside_rect(rbox, rect)
+                and rect[2] <= candidate.bbox[0] + _CAPTION_CELL_TOLERANCE_PT
+                and rect[1] <= cand_y1 + _CAPTION_CELL_TOLERANCE_PT
+                and rect[3] >= cand_y0 - _CAPTION_CELL_TOLERANCE_PT
+            ):
+                return True
+    return False
 
 
 def _is_section_number_prefix(text: str) -> bool:
@@ -540,6 +707,71 @@ def _is_section_number_prefix(text: str) -> bool:
 def _starts_with_section_number(text: str) -> bool:
     words = text.split()
     return bool(words) and _is_section_number_prefix(words[0])
+
+
+def _starts_with_dotted_section_number(text: str) -> bool:
+    words = text.split()
+    return bool(words) and "." in words[0] and _is_section_number_prefix(words[0])
+
+
+_CANONICAL_ROMAN_RE: Final = re.compile(
+    r"M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})"
+)
+_ROMAN_DIGIT_VALUES: Final = {
+    "I": 1,
+    "V": 5,
+    "X": 10,
+    "L": 50,
+    "C": 100,
+    "D": 500,
+    "M": 1000,
+}
+
+
+def _canonical_roman_value(label: str) -> int | None:
+    """Return the value of a canonical roman numeral of two or more letters.
+
+    A single letter (``I``, ``C``) is as likely to be an initial or an
+    appendix letter, and a non-canonical string (``LCD``) is a word, so both
+    return ``None``.
+    """
+    if len(label) < 2 or _CANONICAL_ROMAN_RE.fullmatch(label) is None:
+        return None
+    values = [_ROMAN_DIGIT_VALUES[char] for char in label]
+    return sum(
+        -value if index + 1 < len(values) and value < values[index + 1] else value
+        for index, value in enumerate(values)
+    )
+
+
+def _continues_enumeration_label(head: str, tail: str) -> bool:
+    """Return whether ``tail`` opens a subsection of the label that opens ``head``.
+
+    ``tail`` continues the label when its first word is ``<label>.<n>``, is
+    ``<label><digits>`` (``C1.`` under ``C``), or, for a canonical roman label
+    of two or more letters, starts with the integer the numeral stands for
+    (``4.1`` under ``IV``). A single capital or a non-roman word opens an
+    ordinary title instead, so a decimal tail after it joins.
+    """
+    head_words = head.split()
+    tail_words = tail.split()
+    if not head_words or not tail_words:
+        return False
+    label = head_words[0].rstrip(".)")
+    if not label:
+        return False
+    first = tail_words[0]
+    if first.startswith(f"{label}.") or (
+        label.isalpha()
+        and first.startswith(label)
+        and first[len(label) :][:1].isdigit()
+    ):
+        return True
+    value = _canonical_roman_value(label)
+    if value is None:
+        return False
+    digits = re.match(r"\d+", first)
+    return digits is not None and int(digits.group()) == value
 
 
 def _is_run_in(text: str) -> bool:
@@ -608,13 +840,16 @@ def _bold_candidate(
     *,
     open_line: _Candidate | None,
     base_size: float,
+    has_sized_tier: bool,
     list_member: bool = False,
 ) -> bool:
     """Port liteparse ``looks_like_bold_heading`` (headings.rs L365-L493).
 
     ``open_line`` is liteparse's ``prev_for_gap`` (classify.rs L979-L984):
     the open paragraph line above, absent after a heading or barrier.
-    ``previous`` stays the adjacent fragment for the enumeration guard.
+    The enumeration guard checks ``open_line`` rather than raw ``previous`` so
+    an already-nominated parent heading or caption end does not veto a
+    following subsection heading as a body-size list enumeration.
     """
     text = candidate.text.strip()
     if candidate.assembled_row and list_member:
@@ -638,8 +873,10 @@ def _bold_candidate(
         return False
     if is_vetoed_heading(text, typography_gated=True):
         return False
-    if not candidate.assembled_row and _has_close_enumeration_neighbour(
-        candidate, previous, following
+    if (
+        not candidate.assembled_row
+        and not _is_sub_gate_tier_heading(candidate, base_size, has_sized_tier)
+        and _has_close_enumeration_neighbour(candidate, open_line, following)
     ):
         return False
     if gap_cells(words) >= _MAX_CELLS:
@@ -647,7 +884,7 @@ def _bold_candidate(
     spaced = space_cells(index, words)
     if spaced is None or spaced >= _MAX_CELLS:
         return False
-    if _continues_open_line(candidate, following, base_size):
+    if _continues_open_line(candidate, following, base_size, has_sized_tier):
         return False
     above = None if _is_section_number_lead_in(open_line) else open_line
     if not _breaks(candidate, above):
@@ -655,6 +892,30 @@ def _bold_candidate(
     if following is None or following.line.all_bold:
         return True
     return _breaks(following, candidate)
+
+
+def _is_sub_gate_tier_heading(
+    candidate: _Candidate, base_size: float, has_sized_tier: bool
+) -> bool:
+    """Port pdf-inspector's sub-gate tier admission for a bold line.
+
+    ``detect_header_level`` (analysis.rs L774-L783 at ``ef52f77``) trusts a
+    tier match below the 1.2 x gate, down to 1.05 x body, only for a bold
+    line ("honoring them for non-bold text at the same size would promote
+    captions"). Such tiers exist only through the bold fallback, which runs
+    only when no tier reaches the gate (``if tiers.is_empty()``, analysis.rs
+    L724-L746), so the admission applies only in a document without a sized
+    tier (``has_sized_tier`` false). Such a line is a heading by size
+    evidence, so the enumeration guard, which keeps body-size lists as
+    lists, does not apply. The caller has already established that the line
+    is all bold.
+    """
+    return (
+        not has_sized_tier
+        and candidate.tier is not None
+        and base_size > 0
+        and candidate.size >= _BOLD_BAND_RATIO * base_size
+    )
 
 
 def _has_close_enumeration_neighbour(
@@ -691,11 +952,21 @@ def _is_section_number_lead_in(previous: _Candidate | None) -> bool:
 
 
 def _continues_open_line(
-    previous: _Candidate, current: _Candidate | None, base_size: float
+    previous: _Candidate,
+    current: _Candidate | None,
+    base_size: float,
+    has_sized_tier: bool,
 ) -> bool:
     if current is None or current.leaf != previous.leaf:
         return False
-    if _joins_heading_run(previous, current, base_size, run=previous.text.strip()):
+    if _joins_heading_run(
+        previous,
+        current,
+        base_size,
+        has_sized_tier,
+        run=previous.text.strip(),
+        sized=_has_sub_gate_level(previous, base_size, has_sized_tier),
+    ):
         return False
     if not previous.all_bold or not current.all_bold:
         return False
@@ -707,38 +978,149 @@ def _continues_open_line(
     return not head.endswith((".", ":", ";", "!", "?"))
 
 
-def _in_bold_band(candidate: _Candidate, base_size: float) -> bool:
-    """Whether a bold line is tier-less and at least the bold band above body."""
+def _has_sub_gate_level(
+    candidate: _Candidate, base_size: float, has_sized_tier: bool
+) -> bool:
+    """Whether the sub-gate rule gives this line its tier's level.
+
+    ``effective_heading_level`` passes ``line_is_mostly_bold`` to
+    ``detect_header_level``, whose sub-gate branch (analysis.rs L774-L783 at
+    ``ef52f77``) returns the matched tier's level for a bold line at
+    1.05-1.2 x body; the admission conditions are those of
+    ``_is_sub_gate_tier_heading`` on a bold line.
+    """
+    return candidate.all_bold and _is_sub_gate_tier_heading(
+        candidate, base_size, has_sized_tier
+    )
+
+
+def _peer_level(
+    candidate: _Candidate, base_size: float, has_sized_tier: bool
+) -> int | None:
+    """The 0-based heading level pdf-inspector's size path gives a line, if any.
+
+    ``detect_header_level`` (analysis.rs L774-L802 at ``ef52f77``): a tier
+    match from 1.2 x body gives the tier's level, as does a bold tier match
+    in the sub-gate band (``_has_sub_gate_level``), and an unmatched line at
+    1.5 x body or more gets ``(heading_tiers.len() + 1).min(4)``, the last
+    of the four tiers. That branch is reached by a line no tier matches:
+    once more than four sizes exist, or earlier when a digit-only line, which
+    never defines a tier (analysis.rs L704), is the line at that size. Any
+    other line has no level.
+    """
+    if base_size <= 0:
+        return None
+    if candidate.tier is not None:
+        if _sized_tier(candidate, base_size) or _has_sub_gate_level(
+            candidate, base_size, has_sized_tier
+        ):
+            return candidate.tier
+        return None
+    if candidate.size >= _PEER_UNMATCHED_LEVEL_RATIO * base_size:
+        return _PEER_MAX_TIERS - 1
+    return None
+
+
+def _in_bold_band(
+    candidate: _Candidate, base_size: float, has_sized_tier: bool
+) -> bool:
+    """Whether a level-less bold line is at least the bold band above body.
+
+    A line with a size-path level is outside the band.
+    """
     return (
         base_size > 0
         and candidate.all_bold
         and candidate.size >= _BOLD_BAND_RATIO * base_size
-        and (candidate.tier is None or not _sized_tier(candidate, base_size))
+        and _peer_level(candidate, base_size, has_sized_tier) is None
     )
 
 
-def _joins_heading_run(
-    head: _Candidate, tail: _Candidate, base_size: float, *, run: str
+def _joins_sized_heading(
+    head: _Candidate,
+    tail: _Candidate,
+    base_size: float,
+    has_sized_tier: bool,
+    run: str,
 ) -> bool:
-    """Whether a lowercase all-bold ``tail`` continues the heading run ``head``.
+    """Whether ``tail`` continues the size-promoted heading ``head``.
 
-    Ports pdf-inspector ``merge_heading_lines`` (preprocess.rs L97-L128):
-    both lines bold, the tail lowercase-initial, the head without terminal
-    punctuation, a baseline pitch above zero and below 1.6x the font size, and at most
-    20 words once joined (``run`` is the joined text of the heading run ending
-    at ``head``, which is ``head`` alone when only the pair is known).
-    Departures from the peer: both lines must also sit in the bold band, as
-    the peer's whole form promotes the frozen wrapped-bold control and a
-    body-size bold sentence; row-text lines never join, as the row-text
-    model has no peer counterpart and ``_merge_wrapped`` never merges rows;
-    and ``_merge_wrapped`` must accept the pair, so a joined head never
-    renders without its tail.
+    Ports the same-level branch of pdf-inspector ``merge_heading_lines``
+    (preprocess.rs L78-L90 at ``ef52f77``): ``same_level = prev_level ==
+    Some(curr_level)``, ``y_gap = prev.y - line.y``, ``close_enough = y_gap >
+    0.0 && y_gap < line_font * 2.0`` and ``not_too_long = prev_words +
+    curr_words <= 20``. Its bold-continuation branch needs both lines
+    level-less, so a sized heading never absorbs a line of another level.
+    """
+    level = _peer_level(head, base_size, has_sized_tier)
+    if level is None or _peer_level(tail, base_size, has_sized_tier) != level:
+        return False
+    pitch = tail.bbox[3] - head.bbox[3]
+    if not 0 < pitch < 2.0 * tail.size:
+        return False
+    return len(run.split()) + len(tail.text.split()) <= _MERGE_MAX_WORDS
+
+
+def _joins_heading_run(
+    head: _Candidate,
+    tail: _Candidate,
+    base_size: float,
+    has_sized_tier: bool,
+    *,
+    run: str,
+    sized: bool = False,
+) -> bool:
+    """Whether ``tail`` continues the heading run ``head``.
+
+    A size-promoted head (one with a size-path level) joins only through
+    the peer's same-level branch of ``merge_heading_lines``
+    (``_joins_sized_heading``) and only when ``sized`` is set: the peer
+    merges wrapped lines before its fragment guard runs, but the size path
+    here rejects a lowercase one- or two-word tail before this merge.
+
+    Otherwise this ports the bold-continuation branch (preprocess.rs
+    L97-L128): both lines bold and level-less, the tail lowercase-initial,
+    the head without terminal punctuation, a baseline pitch above zero and
+    below 1.6x the font size, and at most 20 words once joined (``run`` is
+    the joined text of the heading run ending at ``head``, which is ``head``
+    alone when only the pair is known). Departures from the peer: both lines
+    must also sit in the bold band, as the peer's whole form promotes the
+    frozen wrapped-bold control and a body-size bold sentence; row-text lines
+    never join, as the row-text model has no peer counterpart and
+    ``_merge_wrapped`` never merges rows; a sub-gate head keeps the lowercase
+    tail condition above, as the frozen wrapped-bold control holds a
+    marker-led tail ``(a) ...`` out of the heading; a sized head never
+    absorbs a tail that the size path rejects for a structural reason
+    (caption, attribution or ``is_structural_line``), nor any line after a
+    contents marker, as those local vetoes and ``toc_suppress_page`` apply
+    before this merge while the peer merges first; and ``_merge_wrapped``
+    must accept the pair, so a joined head never renders without its tail.
     """
     if head.is_row_text or tail.is_row_text:
         return False
     if tail.leaf != head.leaf:
         return False
-    if not (_in_bold_band(head, base_size) and _in_bold_band(tail, base_size)):
+    if _peer_level(head, base_size, has_sized_tier) is not None:
+        tail_text = tail.text.strip()
+        return (
+            sized
+            and not _is_contents_marker(head.text)
+            and not (
+                _is_caption(tail_text)
+                or _is_attribution(tail_text)
+                or is_structural_line(tail_text)
+            )
+            and _joins_sized_heading(head, tail, base_size, has_sized_tier, run)
+            and (
+                tail.text.lstrip()[:1].islower()
+                or not _has_sub_gate_level(head, base_size, has_sized_tier)
+            )
+            and (_mergeable(head, tail, base_size, has_sized_tier, run))
+        )
+    if not (
+        _in_bold_band(head, base_size, has_sized_tier)
+        and _in_bold_band(tail, base_size, has_sized_tier)
+    ):
         return False
     if head.all_italic != tail.all_italic:
         return False
@@ -753,19 +1135,22 @@ def _joins_heading_run(
         return False
     if len(run.split()) + len(tail.text.split()) > _MERGE_MAX_WORDS:
         return False
-    return _mergeable(head, tail, base_size, run)
+    return _mergeable(head, tail, base_size, has_sized_tier, run)
 
 
 def _absorb_continuations(
     candidates: dict[tuple[int, int], _Candidate],
     nominated: dict[tuple[int, int], int],
     base_size: float,
+    has_sized_tier: bool,
 ) -> dict[tuple[int, int], int]:
     """Nominate lowercase bold continuations at their heading's tier.
 
     ``_bold_candidate`` rejects lowercase lines, so a wrapped bold-band
     heading's tail is never nominated; ``_merge_wrapped`` then joins it
-    because it carries the head's tier. The run is tracked as
+    because it carries the head's tier. The size path likewise rejects a
+    lowercase tail of two words or fewer (``is_heading_fragment``), so size-promoted
+    heads and tails join here too. The run is tracked as
     ``_merge_wrapped`` tracks it: it restarts wherever that merge would not
     join two adjacent same-tier entries.
     """
@@ -779,7 +1164,9 @@ def _absorb_continuations(
                 above in absorbed
                 and absorbed[above] == nominated[key]
                 and len(run.split()) + len(candidate.text.split()) <= _MERGE_MAX_WORDS
-                and _mergeable(candidates[above], candidate, base_size, run)
+                and _mergeable(
+                    candidates[above], candidate, base_size, has_sized_tier, run
+                )
             )
             run = (
                 _join_texts(run, candidate.text.strip())
@@ -787,7 +1174,12 @@ def _absorb_continuations(
                 else candidate.text.strip()
             )
         elif above in absorbed and _joins_heading_run(
-            candidates[above], candidate, base_size, run=run
+            candidates[above],
+            candidate,
+            base_size,
+            has_sized_tier,
+            run=run,
+            sized=True,
         ):
             absorbed[key] = absorbed[above]
             run = _join_texts(run, candidate.text.strip())
@@ -1008,6 +1400,7 @@ def _fragment_candidate(
         assembled_row=assembled_row,
         in_chart=in_chart,
         inline=strip_inline(join_inline((word_inline(word) for word in words), " ")),
+        axis_size=_fragment_axis_size(index, words, size),
     )
 
 
@@ -1261,6 +1654,23 @@ def _row_text_candidates(
     return found
 
 
+def _sequence_items(index: FlowIndex, candidate: _Candidate) -> list[SequenceItem]:
+    """Return the fragment's non-blank spans as the sequence rules read them."""
+    words = [index.words[word_id] for word_id in candidate.word_ids]
+    return [
+        SequenceItem(
+            index.char_runs.get(span.id, ""),
+            span.font,
+            span.size,
+            is_bold_font(span.font, span.flags),
+            span.bbox[0],
+            span.axis_size,
+        )
+        for span in _fragment_spans(index, words)
+        if index.char_runs.get(span.id, "").strip()
+    ]
+
+
 def _in_heading_sequence(
     index: FlowIndex,
     candidate: _Candidate,
@@ -1286,18 +1696,7 @@ def _in_heading_sequence(
     if not sequences or list_member or candidate.in_chart:
         return False
     text = candidate.text.strip()
-    words = [index.words[word_id] for word_id in candidate.word_ids]
-    items = [
-        SequenceItem(
-            index.char_runs.get(span.id, ""),
-            span.font,
-            span.size,
-            is_bold_font(span.font, span.flags),
-            span.bbox[0],
-        )
-        for span in _fragment_spans(index, words)
-        if index.char_runs.get(span.id, "").strip()
-    ]
+    items = _sequence_items(index, candidate)
     if not items:
         return False
     bold = mostly_bold(items)
@@ -1314,12 +1713,95 @@ def _in_heading_sequence(
         is_vetoed_heading(text, typography_gated=True)
         or _is_caption(text)
         or _is_attribution(text)
-        or _has_close_enumeration_neighbour(candidate, previous, following)
+        or _has_close_enumeration_neighbour(candidate, open_line, following)
     ):
         return False
     if not _breaks(candidate, open_line):
         return False
     return following is None or _breaks(following, candidate)
+
+
+def _sidebar_style(
+    index: FlowIndex, candidate: _Candidate
+) -> tuple[str, bool, int] | None:
+    """The fragment's dominant face, boldness and 24 pt indent bucket."""
+    items = _sequence_items(index, candidate)
+    if not items or candidate.is_row_text:
+        return None
+    return dominant_font(items), mostly_bold(items), x_bucket(items)
+
+
+def _in_sidebar_label(
+    index: FlowIndex,
+    candidate: _Candidate,
+    previous: _Candidate | None,
+    following: _Candidate | None,
+    beyond: _Candidate | None,
+    *,
+    open_line: _Candidate | None,
+    sidebar: frozenset[SidebarHeading],
+    page_number: int,
+    list_member: bool,
+) -> bool:
+    """Whether the document's sidebar style supports this line as a heading.
+
+    pdf-inspector heading.rs L394-L504 promotes the labels
+    :func:`~pdftomd.heading_sequences.find_sidebar_headings`
+    returns. A label is supported by its page, collapsed text, face and
+    indent, so body or caption text beside it never joins it. A wrapped
+    label sits on two adjacent fragments of one flow leaf: the head or the
+    tail nominates its continuation only when the two fragments' joined text
+    equals the supported label, and ``_merge_wrapped`` then joins them. The
+    paragraph breaks around the whole label apply as they do for a numbered
+    line: above the head (``open_line``) and below the tail (``beyond`` after
+    a head, ``following`` after a tail). A tail is nominated only once its
+    head is, as ``open_line`` is then absent.
+    """
+    if not sidebar or list_member or candidate.in_chart or candidate.is_row_text:
+        return False
+    style = _sidebar_style(index, candidate)
+    if style is None or not style[1]:
+        return False
+    font, _, bucket = style
+
+    def supported(first: _Candidate, second: _Candidate | None, at: int) -> str | None:
+        text = first.text if second is None else f"{first.text} {second.text}"
+        label = SidebarHeading(page_number, " ".join(text.split()), font, at)
+        return label.text if label in sidebar else None
+
+    def neighbour_bucket(neighbour: _Candidate | None) -> int | None:
+        found = None if neighbour is None else _sidebar_style(index, neighbour)
+        return found[2] if found is not None and found[1] and found[0] == font else None
+
+    following_bucket = neighbour_bucket(following)
+    previous_bucket = neighbour_bucket(previous)
+    if (label := supported(candidate, None, bucket)) is not None:
+        breaks = _breaks(candidate, open_line) and (
+            following is None or _breaks(following, candidate)
+        )
+    elif (
+        following is not None
+        and following_bucket is not None
+        and (label := supported(candidate, following, bucket)) is not None
+    ):
+        breaks = _breaks(candidate, open_line) and (
+            beyond is None or _breaks(beyond, following)
+        )
+    elif (
+        previous is not None
+        and previous_bucket is not None
+        and (label := supported(previous, candidate, previous_bucket)) is not None
+    ):
+        breaks = open_line is None and (
+            following is None or _breaks(following, candidate)
+        )
+    else:
+        return False
+    return breaks and not (
+        is_vetoed_heading(label, typography_gated=True)
+        or _is_caption(label)
+        or _is_attribution(label)
+    )
 
 
 def _nominate(
@@ -1333,6 +1815,8 @@ def _nominate(
     open_line: _Candidate | None,
     list_member: bool = False,
     sequences: frozenset[SequenceHeading] = frozenset(),
+    sidebar: frozenset[SidebarHeading] = frozenset(),
+    beyond: _Candidate | None = None,
     page_number: int = 0,
 ) -> tuple[int, bool] | None:
     """Nominate a size level, else fall through to the bold path.
@@ -1342,7 +1826,11 @@ def _nominate(
     bold level sits one below the size-promoted tiers. A line neither
     path admits is a heading at the bold level when a document numbering
     hierarchy supports it (pdf-inspector heading.rs L329-L504). The flag
-    marks a bold-path admission. Chart rows retain their existing early
+    marks a bold-path admission. A displaced-sidebar label (the same
+    function's sidebar branch) is the last resort and takes the flag too:
+    its own document-wide density guard replaces the page density cap, and
+    the framed-caption companion guard still applies to it. ``beyond`` is
+    the fragment after ``following``. Chart rows retain their existing early
     0.95 x body floor (convert.rs L1150-L1160 at
     ``ef52f77``).
     """
@@ -1354,7 +1842,7 @@ def _nominate(
         and _sized_tier(candidate, base_size)
         and _keeps_size_level(candidate, open_line)
         and not is_purely_numeric(text)
-        and not is_vetoed_heading(text, typography_gated=True)
+        and not is_vetoed_heading(text, typography_gated=True, size_promoted=True)
     ):
         return candidate.tier, False
     level = min(_size_tier_count(tiers, base_size), _MAX_HEADING_LEVEL - 1)
@@ -1365,6 +1853,7 @@ def _nominate(
         following,
         open_line=open_line,
         base_size=base_size,
+        has_sized_tier=_size_tier_count(tiers, base_size) > 0,
         list_member=list_member,
     ):
         return level, True
@@ -1379,6 +1868,18 @@ def _nominate(
         list_member=list_member,
     ):
         return level, False
+    if _in_sidebar_label(
+        index,
+        candidate,
+        previous,
+        following,
+        beyond,
+        open_line=open_line,
+        sidebar=sidebar,
+        page_number=page_number,
+        list_member=list_member,
+    ):
+        return level, True
     return None
 
 
@@ -1501,6 +2002,7 @@ def classify_flow_headings(
                 members=tuple(
                     (piece.occurrence, piece.word_id) for piece in entry.pieces
                 ),
+                axis_size=entry.axis_size or entry.heading_size,
             )
             candidates[(leaf_no, position)] = candidate
     lines = {key: candidate.line for key, candidate in candidates.items()}
@@ -1577,9 +2079,24 @@ def classify_flow_headings(
             font_stats.base_size,
             open_line=None if above in nominated or above in caption_ends else previous,
             sequences=font_stats.heading_sequences,
+            sidebar=font_stats.sidebar_headings,
+            beyond=candidates.get((key[0], key[1] + 2)),
             page_number=analysis.geometry.page_number,
         )
         if nomination is not None:
+            if nomination[1] and _is_framed_caption_companion(
+                analysis, index, candidate, font_stats.base_size
+            ):
+                caption_units.append(
+                    CaptionUnit(
+                        (key,),
+                        candidate.text,
+                        frozenset(candidate.members),
+                        candidate.inline,
+                    )
+                )
+                caption_ends.add(key)
+                continue
             nominated[key] = nomination[0]
             if nomination[1]:
                 cap_exempt.add(key)
@@ -1680,9 +2197,17 @@ def classify_flow_headings(
         if key not in caption_keys
     }
     fragment_kept = _absorb_continuations(
-        candidates, fragment_kept, font_stats.base_size
+        candidates,
+        fragment_kept,
+        font_stats.base_size,
+        _size_tier_count(tiers, font_stats.base_size) > 0,
     )
-    merged = _merge_wrapped(candidates, fragment_kept, font_stats.base_size)
+    merged = _merge_wrapped(
+        candidates,
+        fragment_kept,
+        font_stats.base_size,
+        _size_tier_count(tiers, font_stats.base_size) > 0,
+    )
     texts, word_ids, members, inlines = _merged_text(candidates, fragment_kept, merged)
     return FlowHeadings(
         merged,
@@ -1764,6 +2289,7 @@ def _merge_wrapped(
     candidates: dict[tuple[int, int], _Candidate],
     nominated: dict[tuple[int, int], int],
     base_size: float,
+    has_sized_tier: bool,
 ) -> dict[tuple[int, int], int]:
     by_leaf: dict[int, list[int]] = {}
     for leaf_no, position in nominated:
@@ -1790,7 +2316,9 @@ def _merge_wrapped(
                 current = candidates[key]
                 if words + len(current.text.split()) > _MERGE_MAX_WORDS:
                     break
-                if not _mergeable(previous, current, base_size, accumulated):
+                if not _mergeable(
+                    previous, current, base_size, has_sized_tier, accumulated
+                ):
                     break
                 accumulated = _join_texts(accumulated, current.text.strip())
                 words += len(current.text.split())
@@ -1803,14 +2331,22 @@ def _merge_wrapped(
 
 
 def _mergeable(
-    previous: _Candidate, current: _Candidate, base_size: float, accumulated: str
+    previous: _Candidate,
+    current: _Candidate,
+    base_size: float,
+    has_sized_tier: bool,
+    accumulated: str,
 ) -> bool:
     gap = current.bbox[1] - previous.bbox[3]
     if not (-previous.size * 0.5 <= gap < 2.0 * previous.size):
         return False
     head = accumulated.rstrip()
     tail = current.text.strip()
-    if _starts_with_section_number(head) and _starts_with_section_number(tail):
+    if (_starts_with_section_number(head) and _starts_with_section_number(tail)) or (
+        _ENUMERATION_START_RE.match(head) is not None
+        and _starts_with_dotted_section_number(tail)
+        and _continues_enumeration_label(head, tail)
+    ):
         return False
     if not base_size or abs(previous.size - base_size) / base_size >= _BODY_TIER_RATIO:
         return True
@@ -1819,7 +2355,13 @@ def _mergeable(
         current.all_italic,
     ):
         return False
-    if head.endswith((".", ":", ";", "!", "?")):
+    if head.endswith((".", ":", ";", "!", "?")) and not (
+        _has_sub_gate_level(previous, base_size, has_sized_tier)
+        and _peer_level(current, base_size, has_sized_tier)
+        == _peer_level(previous, base_size, has_sized_tier)
+    ):
+        # Two lines with the same tier level join by the peer's same-level rule
+        # (preprocess.rs L78-L90), which has no terminal-punctuation condition.
         return False
     first = next((char for char in tail if char.isalpha()), "")
     if first.islower():

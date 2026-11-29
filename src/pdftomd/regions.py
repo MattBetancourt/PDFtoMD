@@ -57,11 +57,11 @@ from pdftomd.vector_grid import (
     bar_series,
     chart_signals,
     drawn_marks,
-    drawn_rules,
+    page_drawn_rules,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Callable, Collection, Sequence
 
     from pdftomd.geometry import BBox
     from pdftomd.page_model import (
@@ -216,6 +216,293 @@ def _touch(a: BBox, b: BBox, margin: float) -> bool:
     )
 
 
+# Below this count, the direct active-list sweep avoids segment-tree setup.
+_SWEEP_TREE_THRESHOLD: Final = 64
+
+
+def _sweep_components_small(
+    items: Sequence[Drawn],
+    union: Callable[[int, int], None],
+) -> None:
+    """Direct x-sweep for small inputs or degenerate inverted bounding boxes."""
+    margin = _RULE_JOIN_PT
+    active: list[int] = []
+    for index in sorted(range(len(items)), key=lambda i: (items[i].bbox[0], i)):
+        item = items[index]
+        active = [
+            other for other in active if items[other].bbox[2] + margin >= item.bbox[0]
+        ]
+        for other in active:
+            if item.rule == "h" and items[other].rule == "h":
+                continue
+            if _touch(item.bbox, items[other].bbox, margin):
+                union(index, other)
+        active.append(index)
+
+
+def _drain_h_cover(
+    cover_h: list[list[tuple[float, int]] | None],
+    node: int,
+    x0: float,
+    index: int,
+    union: Callable[[int, int], None],
+) -> None:
+    """Union ``index`` with active horizontal rules at ``node`` and collapse them."""
+    entries = cover_h[node]
+    if entries is None:
+        return
+    if len(entries) == 1:
+        hx1m, h_idx = entries[0]
+        if hx1m >= x0:
+            union(index, h_idx)
+        else:
+            cover_h[node] = None
+        return
+    best_x1m = -math.inf
+    best_idx = -1
+    for hx1m, h_idx in entries:
+        if hx1m >= x0:
+            union(index, h_idx)
+            if hx1m > best_x1m:
+                best_x1m = hx1m
+                best_idx = h_idx
+    cover_h[node] = [(best_x1m, best_idx)] if best_idx >= 0 else None
+
+
+def _absorb_non_h_subtree(
+    root_node: int,
+    size: int,
+    x0: float,
+    index: int,
+    cover_x1m: list[float],
+    cover_idx: list[int],
+    sub_x1m: list[float],
+    sub_rep: list[int],
+    unified: bytearray,
+    stack: list[int],
+    union: Callable[[int, int], None],
+) -> None:
+    """Union ``index`` with all active non-horizontal items in ``root_node``'s subtree."""
+    stack.append(root_node)
+    while stack:
+        node = stack.pop()
+        if sub_x1m[node] < x0:
+            unified[node] = 1
+            continue
+        if unified[node]:
+            union(index, sub_rep[node])
+            continue
+        if cover_x1m[node] >= x0:
+            union(index, cover_idx[node])
+        if node < size:
+            left_child = node << 1
+            stack.append(left_child)
+            stack.append(left_child | 1)
+        unified[node] = 1
+
+
+def _absorb_h_subtree(
+    root_node: int,
+    size: int,
+    x0: float,
+    index: int,
+    cover_h: list[list[tuple[float, int]] | None],
+    sub_x1m: list[float],
+    sub_rep: list[int],
+    unified: bytearray,
+    stack: list[int],
+    union: Callable[[int, int], None],
+) -> None:
+    """Union ``index`` with all active horizontal rules in ``root_node``'s subtree."""
+    stack.append(root_node)
+    while stack:
+        node = stack.pop()
+        if sub_x1m[node] < x0:
+            cover_h[node] = None
+            unified[node] = 1
+            continue
+        if unified[node]:
+            union(index, sub_rep[node])
+            continue
+        _drain_h_cover(cover_h, node, x0, index, union)
+        if node < size:
+            left_child = node << 1
+            stack.append(left_child)
+            stack.append(left_child | 1)
+        unified[node] = 1
+
+
+def _sweep_components_tree(
+    items: Sequence[Drawn],
+    y0_coords: list[float],
+    has_h: bool,
+    union: Callable[[int, int], None],
+) -> None:
+    """O(n log n) x-sweep using compressed-y segment trees with subtree unification.
+
+    Each non-inverted box ``(x0, y0, x1, y1)`` maps to closed x-interval
+    ``[x0, x1 + _RULE_JOIN_PT]`` and compressed y-interval ``[ly, ry]`` over
+    sorted unique ``y0`` values, which preserves ``_touch`` bit-for-bit.
+    Non-horizontal items and horizontal rules live in separate trees so
+    horizontal rules never join each other directly; ``unified`` marks
+    subtrees whose active items already share one component, preventing
+    quadratic re-traversal inside dense overlapping clusters.
+    """
+    margin = _RULE_JOIN_PT
+    y0_index = {y: i for i, y in enumerate(y0_coords)}
+    size = 1 << (len(y0_coords) - 1).bit_length()
+    tree_len = size << 1
+    neg_inf = -math.inf
+
+    cover_a_x1m = [neg_inf] * tree_len
+    cover_a_idx = [-1] * tree_len
+    sub_a_x1m = [neg_inf] * tree_len
+    sub_a_rep = [-1] * tree_len
+    unified_a = bytearray(b"\x01") * tree_len
+
+    cover_h: list[list[tuple[float, int]] | None] = [None] * tree_len if has_h else []
+    sub_h_x1m = [neg_inf] * tree_len if has_h else []
+    sub_h_rep = [-1] * tree_len if has_h else []
+    unified_h = bytearray(b"\x01") * tree_len if has_h else bytearray()
+
+    order = sorted(range(len(items)), key=lambda i: (items[i].bbox[0], i))
+    canon: list[int] = []
+    stack: list[int] = []
+
+    for index in order:
+        item = items[index]
+        x0, y0, x1, y1 = item.bbox
+        x1m = x1 + margin
+        ly = y0_index[y0]
+        ry = bisect_right(y0_coords, y1 + margin) - 1
+
+        canon.clear()
+        l_node = ly + size
+        r_node = ry + size
+        anc_l = 0
+        anc_r = 0
+        while l_node <= r_node:
+            if l_node & 1:
+                if not anc_l:
+                    anc_l = l_node >> 1
+                canon.append(l_node)
+                l_node += 1
+            if not (r_node & 1):
+                if not anc_r:
+                    anc_r = r_node >> 1
+                canon.append(r_node)
+                r_node -= 1
+            l_node >>= 1
+            r_node >>= 1
+
+        if item.rule != "h":
+            for start_u in (anc_l, anc_r):
+                u = start_u
+                while u:
+                    if cover_a_x1m[u] >= x0:
+                        union(index, cover_a_idx[u])
+                    if x1m > sub_a_x1m[u]:
+                        sub_a_x1m[u] = x1m
+                        sub_a_rep[u] = index
+                    unified_a[u] = 0
+                    u >>= 1
+            for v in canon:
+                if sub_a_x1m[v] >= x0:
+                    if unified_a[v]:
+                        union(index, sub_a_rep[v])
+                    else:
+                        _absorb_non_h_subtree(
+                            v,
+                            size,
+                            x0,
+                            index,
+                            cover_a_x1m,
+                            cover_a_idx,
+                            sub_a_x1m,
+                            sub_a_rep,
+                            unified_a,
+                            stack,
+                            union,
+                        )
+                if x1m > cover_a_x1m[v]:
+                    cover_a_x1m[v] = x1m
+                    cover_a_idx[v] = index
+                if x1m > sub_a_x1m[v]:
+                    sub_a_x1m[v] = x1m
+                    sub_a_rep[v] = index
+                unified_a[v] = 1
+
+            if has_h and sub_h_x1m[1] >= x0:
+                for start_u in (anc_l, anc_r):
+                    u = start_u
+                    while u:
+                        if cover_h[u] is not None:
+                            _drain_h_cover(cover_h, u, x0, index, union)
+                        u >>= 1
+                for v in canon:
+                    if sub_h_x1m[v] >= x0:
+                        if unified_h[v]:
+                            union(index, sub_h_rep[v])
+                        else:
+                            _absorb_h_subtree(
+                                v,
+                                size,
+                                x0,
+                                index,
+                                cover_h,
+                                sub_h_x1m,
+                                sub_h_rep,
+                                unified_h,
+                                stack,
+                                union,
+                            )
+        else:
+            if sub_a_x1m[1] >= x0:
+                for start_u in (anc_l, anc_r):
+                    u = start_u
+                    while u:
+                        if cover_a_x1m[u] >= x0:
+                            union(index, cover_a_idx[u])
+                        u >>= 1
+                for v in canon:
+                    if sub_a_x1m[v] >= x0:
+                        if unified_a[v]:
+                            union(index, sub_a_rep[v])
+                        else:
+                            _absorb_non_h_subtree(
+                                v,
+                                size,
+                                x0,
+                                index,
+                                cover_a_x1m,
+                                cover_a_idx,
+                                sub_a_x1m,
+                                sub_a_rep,
+                                unified_a,
+                                stack,
+                                union,
+                            )
+
+            for start_u in (anc_l, anc_r):
+                u = start_u
+                while u:
+                    if x1m > sub_h_x1m[u]:
+                        sub_h_x1m[u] = x1m
+                        sub_h_rep[u] = index
+                    unified_h[u] = 0
+                    u >>= 1
+            for v in canon:
+                entries = cover_h[v]
+                if entries is None:
+                    cover_h[v] = [(x1m, index)]
+                else:
+                    entries.append((x1m, index))
+                if x1m > sub_h_x1m[v]:
+                    sub_h_x1m[v] = x1m
+                    sub_h_rep[v] = index
+                unified_h[v] = 0
+
+
 def _components(items: Sequence[Drawn]) -> list[list[int]]:
     """Group drawn items into connected components, by a sort-and-sweep on x.
 
@@ -224,7 +511,13 @@ def _components(items: Sequence[Drawn]) -> list[list[int]]:
     horizontal rules alone never forms one component. Members of one bar
     series also join.
     """
-    parent = list(range(len(items)))
+    count = len(items)
+    if count == 0:
+        return []
+    if count == 1:
+        return [[0]]
+
+    parent = list(range(count))
 
     def find(index: int) -> int:
         while parent[index] != index:
@@ -235,28 +528,49 @@ def _components(items: Sequence[Drawn]) -> list[list[int]]:
     def union(a: int, b: int) -> None:
         root_a, root_b = find(a), find(b)
         if root_a != root_b:
-            parent[max(root_a, root_b)] = min(root_a, root_b)
+            if root_a < root_b:
+                parent[root_b] = root_a
+            else:
+                parent[root_a] = root_b
 
-    active: list[int] = []
-    for index in sorted(range(len(items)), key=lambda i: (items[i].bbox[0], i)):
-        item = items[index]
-        active = [
-            other
-            for other in active
-            if items[other].bbox[2] + _RULE_JOIN_PT >= item.bbox[0]
-        ]
-        for other in active:
-            if item.rule == "h" and items[other].rule == "h":
-                continue
-            if _touch(item.bbox, items[other].bbox, _RULE_JOIN_PT):
-                union(index, other)
-        active.append(index)
+    if count <= _SWEEP_TREE_THRESHOLD:
+        _sweep_components_small(items, union)
+    else:
+        margin = _RULE_JOIN_PT
+        has_h = False
+        has_non_h = False
+        has_inverted = False
+        y0_set: set[float] = set()
+        for item in items:
+            bx0, by0, bx1, by1 = item.bbox
+            if (
+                not (
+                    math.isfinite(bx0)
+                    and math.isfinite(by0)
+                    and math.isfinite(bx1)
+                    and math.isfinite(by1)
+                )
+                or bx0 > bx1 + margin
+                or by0 > by1 + margin
+            ):
+                has_inverted = True
+                break
+            if item.rule == "h":
+                has_h = True
+            else:
+                has_non_h = True
+            y0_set.add(by0)
+        if has_inverted:
+            _sweep_components_small(items, union)
+        elif has_non_h:
+            _sweep_components_tree(items, sorted(y0_set), has_h, union)
+
     bars = [index for index, item in enumerate(items) if item.bar]
     for run in bar_series([items[index].bbox for index in bars]):
         for a, b in itertools.pairwise(run):
             union(bars[a], bars[b])
     groups: dict[int, list[int]] = {}
-    for index in range(len(items)):
+    for index in range(count):
         groups.setdefault(find(index), []).append(index)
     return list(groups.values())
 
@@ -824,13 +1138,8 @@ def recover_banded_table(
         if len(table_b_lines) < 3:
             continue
 
-        hs = [
-            (rule_top.bbox[1], rule_top.bbox[0], rule_top.bbox[2]),
-            (rule_bot.bbox[3], rule_bot.bbox[0], rule_bot.bbox[2]),
-        ]
-        vs = [(v.bbox[0], v.bbox[1], v.bbox[3]) for v in verticals]
         candidate = detect_banded_table(
-            table_b_lines, hs=hs, vs=vs, height=page.height, band=(y0, y1)
+            table_b_lines, band=(y0, y1), height=page.height
         )
         if candidate is None:
             continue
@@ -976,7 +1285,7 @@ def _drawn_regions(
         return [], set()
     items = [
         Drawn(rule.bbox, rule.orientation, False, rule.fill_edge)
-        for rule in drawn_rules(geometry.paths)
+        for rule in page_drawn_rules(geometry)
         if rule.visible
     ]
     items.extend(
@@ -1601,6 +1910,7 @@ class _Join:
     block: int
     header: list[list[Word]]
     body: list[Word]
+    after: list[list[Word]]
     tracks: list[tuple[float, float]]
 
 
@@ -1694,7 +2004,7 @@ def _absorb_header_frames(
     """
     rules = [
         rule.bbox
-        for rule in drawn_rules(geometry.paths)
+        for rule in page_drawn_rules(geometry)
         if rule.visible and rule.orientation == "h"
     ]
     regions = [region for region, _words in (*drawn, *text)]
@@ -1716,9 +2026,11 @@ def _absorb_header_frames(
         body = block_words[block.id]
         cut = _columns(page, [_Item(word.bbox, word, (1, word.id)) for word in body])
         header = _rows(page, words)
-        first = _rows(page, body)[0]
+        first, *after = _rows(page, body)
         tracks = _extents(cut)
-        if len(cut) < _TABLE_MIN_COLUMNS or not header_absorbed(header, first, tracks):
+        if len(cut) < _TABLE_MIN_COLUMNS or not header_absorbed(
+            header, first, tracks, after
+        ):
             continue
         box = bbox_union((frame.bbox, block.bbox))
         if not _clear(box, regions, (frame.id, block.id)):
@@ -1727,7 +2039,7 @@ def _absorb_header_frames(
             block.id, block.kind, box, block.evidence, (frame.bbox,)
         )
         dropped.add(frame.id)
-        joins.append(_Join(frame, block.id, header, first, tracks))
+        joins.append(_Join(frame, block.id, header, first, after, tracks))
     current = {
         region.id: joined.get(region.id, region)
         for region in regions
@@ -1749,6 +2061,7 @@ def _absorb_header_frames(
                 [*_rows(page, block_words[above.id]), *join.header],
                 join.body,
                 join.tracks,
+                join.after,
             )
         ):
             continue
@@ -1802,6 +2115,16 @@ def type_regions(text: PageText, geometry: PageGeometry) -> tuple[Region, ...]:
         Region(index, "figure", image.bbox, ("image",))
         for index, image in enumerate(geometry.images)
     ]
+    vector_offset = len(regions)
+    regions.extend(
+        Region(
+            vector_offset + position,
+            "figure",
+            figure.bbox,
+            ("vector_figure",),
+        )
+        for position, figure in enumerate(geometry.vector_figures)
+    )
     page = build_page(text, geometry)
     drawn, claimed = _drawn_regions(page, geometry, len(regions))
     first_text = len(regions) + len(drawn)

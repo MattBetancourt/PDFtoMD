@@ -1,7 +1,8 @@
 """Pure two-column banded table detection engine.
 
-Implements rule-band discovery, gutter splitting, track inference, and
-cell assignment for worksheets and banded tables bounded by horizontal rules.
+Implements gutter splitting, track inference, and cell assignment for
+worksheets and banded tables inside a band the caller bounds with horizontal
+rules.
 """
 
 from __future__ import annotations
@@ -21,7 +22,6 @@ __all__ = [
     "detect_banded_table",
     "infer_tracks",
     "line_pieces",
-    "rule_bands",
     "spacing_cv",
     "split_cells",
     "split_span_at_gutters",
@@ -343,199 +343,156 @@ def spacing_cv(
     return f(f(math.sqrt(variance)) / mean)
 
 
-def rule_bands(
-    hs: list[tuple[float, float, float]],
-    vs: list[tuple[float, float, float]],
-    height: float,
-) -> list[tuple[float, float]]:
-    """Detect candidate horizontal rule bands bounded by drawn rules.
-
-    Args:
-        hs: Horizontal rules as (y, x0, x1) triples.
-        vs: Vertical rules as (x, y0, y1) triples.
-        height: Total page height for bounds checking.
-
-    Returns:
-        List of (top_y, bottom_y) tuples for admitted bands.
-    """
-    bands: list[tuple[float, float]] = []
-    for top, bottom in zip(hs, hs[1:]):
-        sep = f(bottom[0] - top[0])
-        if not (10.0 <= sep < f(height * f(0.5))):
-            continue
-        overlap = max(f(min(top[2], bottom[2]) - max(top[1], bottom[1])), 0.0)
-        extent = max(f(top[2] - top[1]), f(bottom[2] - bottom[1]), 1.0)
-        if f(overlap / extent) < f(0.6):
-            continue
-        if any(v[1] < f(bottom[0] - 1.0) and v[2] > f(top[0] + 1.0) for v in vs):
-            continue
-        bands.append((top[0], bottom[0]))
-    return bands
-
-
 def detect_banded_table(
     lines: list[BandedLine],
-    hs: list[tuple[float, float, float]] | None = None,
-    vs: list[tuple[float, float, float]] | None = None,
+    band: tuple[float, float],
     height: float | None = None,
     claimed: list[tuple[int, int]] | None = None,
-    band: tuple[float, float] | None = None,
 ) -> BandedTableCandidate | None:
     """Detect and extract a two-column banded table candidate.
 
+    The caller supplies the band between a pair of drawn horizontal rules and
+    owns the rule-pair checks (overlap, extent, vertical rules crossing it).
+
     Args:
         lines: Sorted lines on the page or region.
-        hs: Optional horizontal rules as (y, x0, x1) triples.
-        vs: Optional vertical rules as (x, y0, y1) triples.
-        height: Optional page height for rule band qualification.
+        band: The (top_y, bottom_y) band to evaluate.
+        height: Optional page height; when given, the band must be at least 10
+            points and under half of it.
         claimed: Optional intervals of already claimed line indices.
-        band: Optional explicit (top_y, bottom_y) band to evaluate.
 
     Returns:
         BandedTableCandidate if an admitted candidate passes all guards, else None.
     """
-    if band is not None:
-        if height is not None and not (10.0 <= (band[1] - band[0]) < 0.5 * height):
-            return None
-        bands = [band]
-    else:
-        if hs is None or vs is None or height is None:
-            return None
-        bands = rule_bands(hs, vs, height)
-
-    if not bands:
+    if height is not None and not (10.0 <= (band[1] - band[0]) < 0.5 * height):
         return None
 
     pieces = [line_pieces(line) for line in lines]
 
-    for y0, y1 in bands:
-        inside = [
-            i
-            for i, line in enumerate(lines)
-            if y0 < f(line.y + f(line.height * f(0.5))) < y1
-        ]
-        if len(inside) < 3 or inside[-1] - inside[0] + 1 != len(inside):
-            continue
-        bs, be = inside[0], inside[-1] + 1
-        if any(a < be and bs < b for a, b in claimed or []):
-            continue
-        if len(pieces[bs]) != 2:
-            continue
+    y0, y1 = band
+    inside = [
+        i
+        for i, line in enumerate(lines)
+        if y0 < f(line.y + f(line.height * f(0.5))) < y1
+    ]
+    if len(inside) < 3 or inside[-1] - inside[0] + 1 != len(inside):
+        return None
+    bs, be = inside[0], inside[-1] + 1
+    if any(a < be and bs < b for a, b in claimed or []):
+        return None
+    if len(pieces[bs]) != 2:
+        return None
 
-        band_lines = lines[bs:be]
-        band_pieces = pieces[bs:be]
+    band_lines = lines[bs:be]
+    band_pieces = pieces[bs:be]
 
-        tracks = infer_tracks(band_lines, band_pieces, 0)
-        minimum = 2
-        if len(tracks) < minimum:
-            continue
-        baseline_cells = len(split_cells(band_lines[0]))
-        if len(tracks) <= baseline_cells:
-            continue
+    tracks = infer_tracks(band_lines, band_pieces, 0)
+    minimum = 2
+    if len(tracks) < minimum:
+        return None
+    baseline_cells = len(split_cells(band_lines[0]))
+    if len(tracks) <= baseline_cells:
+        return None
 
-        font = (
-            band_lines[0].font
-            if band_lines[0].font > 0
-            else max(band_lines[0].height, 1.0)
-        )
-        min_track_gap = max(f(font * f(1.5)), 12.0)
-        if min(f(b - a) for a, b in zip(tracks, tracks[1:])) < min_track_gap:
-            continue
+    font = (
+        band_lines[0].font if band_lines[0].font > 0 else max(band_lines[0].height, 1.0)
+    )
+    min_track_gap = max(f(font * f(1.5)), 12.0)
+    if min(f(b - a) for a, b in zip(tracks, tracks[1:])) < min_track_gap:
+        return None
 
-        body_start: int | None = None
-        k = used = 0
-        while k < len(band_lines) and used < 12:
-            if k > 0 and not adjacent(band_lines[k - 1], band_lines[k]):
-                break
-            if len(band_pieces[k]) >= len(tracks) and all(
-                sum(t >= f(p.x - 6.0) and t <= f(p.end_x + 6.0) for t in tracks) == 1
-                for p in band_pieces[k]
-            ):
-                body_start = k
-                break
-            k, used = k + 1, used + 1
+    body_start: int | None = None
+    k = used = 0
+    while k < len(band_lines) and used < 12:
+        if k > 0 and not adjacent(band_lines[k - 1], band_lines[k]):
+            break
+        if len(band_pieces[k]) >= len(tracks) and all(
+            sum(t >= f(p.x - 6.0) and t <= f(p.end_x + 6.0) for t in tracks) == 1
+            for p in band_pieces[k]
+        ):
+            body_start = k
+            break
+        k, used = k + 1, used + 1
 
-        if body_start is None:
-            continue
+    if body_start is None:
+        return None
 
-        first = cells_from_pieces(band_pieces[body_start], tracks, allow_single=True)
-        if first is None or sum(bool(c["text"]) for c in first) < minimum:
-            continue
+    first = cells_from_pieces(band_pieces[body_start], tracks, allow_single=True)
+    if first is None or sum(bool(c["text"]) for c in first) < minimum:
+        return None
 
-        rows: list[tuple[int, list[dict[str, Any]]]] = [(body_start, first)]
-        skipped: list[int] = []
-        j = body_start + 1
-        right = f(tracks[-1] + 8.0)
-        while j < len(band_lines):
-            if band_lines[j].x > right:
-                skipped.append(j)
-                j += 1
-                continue
-            if not adjacent(band_lines[rows[-1][0]], band_lines[j]):
-                break
-            cells = cells_from_pieces(band_pieces[j], tracks, allow_single=True)
-            if cells is None or all(not c["text"] for c in cells):
-                break
-            rows.append((j, cells))
+    rows: list[tuple[int, list[dict[str, Any]]]] = [(body_start, first)]
+    skipped: list[int] = []
+    j = body_start + 1
+    right = f(tracks[-1] + 8.0)
+    while j < len(band_lines):
+        if band_lines[j].x > right:
+            skipped.append(j)
             j += 1
-
-        if len(rows) < 2:
             continue
-        if body_start > 0 and len(rows) < 3:
-            continue
+        if not adjacent(band_lines[rows[-1][0]], band_lines[j]):
+            break
+        cells = cells_from_pieces(band_pieces[j], tracks, allow_single=True)
+        if cells is None or all(not c["text"] for c in cells):
+            break
+        rows.append((j, cells))
+        j += 1
 
-        cv = spacing_cv(rows, band_lines)
-        if cv > f(0.5):
-            continue
+    if len(rows) < 2:
+        return None
+    if body_start > 0 and len(rows) < 3:
+        return None
 
-        if body_start != 0:
-            continue
+    cv = spacing_cv(rows, band_lines)
+    if cv > f(0.5):
+        return None
 
-        bold_header = all(c["bold"] and c["text"] for c in rows[0][1])
-        rendered_rows = [[c["text"] for c in cells] for _, cells in rows]
-        header = rendered_rows[0] if bold_header else None
-        body = rendered_rows[1:] if bold_header else rendered_rows
-        if (header is None and len(body) < 2) or not body:
-            continue
+    if body_start != 0:
+        return None
 
-        start = 0 + bs
-        end = j + bs
-        consumed = lines[start:end]
+    bold_header = all(c["bold"] and c["text"] for c in rows[0][1])
+    rendered_rows = [[c["text"] for c in cells] for _, cells in rows]
+    header = rendered_rows[0] if bold_header else None
+    body = rendered_rows[1:] if bold_header else rendered_rows
+    if (header is None and len(body) < 2) or not body:
+        return None
 
-        x0 = min(line.x for line in consumed)
-        x1 = max(
-            (s.x + max(s.width, 0.0) for line in consumed for s in line.spans),
-            default=x0,
+    start = 0 + bs
+    end = j + bs
+    consumed = lines[start:end]
+
+    x0 = min(line.x for line in consumed)
+    x1 = max(
+        (s.x + max(s.width, 0.0) for line in consumed for s in line.spans),
+        default=x0,
+    )
+    bbox = (x0, y0, x1, y1)
+
+    # Conservation check: strict conservation veto formulation across bbox
+    in_bbox = [
+        line
+        for line in band_lines
+        if any(s.x < x1 and f(s.x + max(s.width, 0.0)) > x0 for s in line.spans)
+    ]
+    source_text = collapse(" ".join(s.text for line in in_bbox for s in line.spans))
+    output_text = collapse(
+        " ".join(
+            [
+                *(header or []),
+                *(cell for row in body for cell in row),
+            ]
         )
-        bbox = (x0, y0, x1, y1)
+    )
+    if len(in_bbox) != len(consumed) or source_text != output_text:
+        return None
 
-        # Conservation check: strict conservation veto formulation across bbox
-        in_bbox = [
-            line
-            for line in band_lines
-            if any(s.x < x1 and f(s.x + max(s.width, 0.0)) > x0 for s in line.spans)
-        ]
-        source_text = collapse(" ".join(s.text for line in in_bbox for s in line.spans))
-        output_text = collapse(
-            " ".join(
-                [
-                    *(header or []),
-                    *(cell for row in body for cell in row),
-                ]
-            )
-        )
-        if len(in_bbox) != len(consumed) or source_text != output_text:
-            continue
-
-        return BandedTableCandidate(
-            header=header,
-            rows=body,
-            bbox=bbox,
-            tracks=tracks,
-            spacing_cv=cv,
-            start_line_idx=start,
-            end_line_idx=end,
-            consumed_line_ids=[line.source_id for line in consumed],
-        )
-
-    return None
+    return BandedTableCandidate(
+        header=header,
+        rows=body,
+        bbox=bbox,
+        tracks=tracks,
+        spacing_cv=cv,
+        start_line_idx=start,
+        end_line_idx=end,
+        consumed_line_ids=[line.source_id for line in consumed],
+    )

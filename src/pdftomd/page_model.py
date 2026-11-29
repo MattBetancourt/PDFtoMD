@@ -9,12 +9,17 @@ Empty and whitespace-only spans are kept, because line metrics use them.
 
 from __future__ import annotations
 
+import operator
+from array import array
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, overload
 
 from pdftomd.geometry import intersection_area, valid_bbox
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from pdftomd.geometry import BBox
 
 # A span run's vertical position on its line; a word whose characters come
@@ -41,6 +46,7 @@ RegionKind = Literal[
 # What a region's kind rests on; ``ChartSignal`` values are a subset.
 EvidenceKind = Literal[
     "image",
+    "vector_figure",
     "rule_frame",
     "rule_band",
     "filled_cells",
@@ -70,7 +76,12 @@ class Char:
 
 @dataclass(frozen=True, slots=True)
 class Span:
-    """One structured-text span: a run of characters in one font and size."""
+    """One structured-text span: a run of characters in one font and size.
+
+    ``size`` is MuPDF's ``sqrt|det|`` scalar. ``axis_size`` is the larger
+    text-matrix axis (see :func:`~pdftomd.fonts.axis_size`); 0.0
+    means unset and reads as ``size``.
+    """
 
     id: int
     line_id: int
@@ -78,9 +89,13 @@ class Span:
     font: str
     size: float
     flags: int
-    has_to_unicode: bool
     bbox: BBox
     origin: tuple[float, float]
+    axis_size: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.axis_size <= 0.0:
+            object.__setattr__(self, "axis_size", self.size)
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,11 +119,145 @@ class ImageBlock:
 
 
 @dataclass(frozen=True, slots=True)
+class VectorFigureBlock:
+    """One dense vector-art figure region in unrotated page coordinates."""
+
+    bbox: BBox
+
+
+SEGMENT_KIND_LINE: Final[int] = 0
+SEGMENT_KIND_CURVE: Final[int] = 1
+SEGMENT_KIND_RECT: Final[int] = 2
+SEGMENT_KIND_QUAD: Final[int] = 3
+_SEGMENT_KIND_BY_CODE: Final[tuple[SegmentKind, ...]] = (
+    "line",
+    "curve",
+    "rect",
+    "quad",
+)
+
+
+@dataclass(frozen=True, slots=True)
 class PathSegment:
     """One drawing command of a path, by its bounding box."""
 
     kind: SegmentKind
     bbox: BBox
+
+
+class PackedSegments(Sequence[PathSegment]):
+    """Compact immutable sequence of :class:`PathSegment` values.
+
+    Stores segment kind codes in ``bytes`` (one byte per segment) and segment
+    bounding boxes in a flat ``array('d')`` (four IEEE-754 doubles per
+    segment), avoiding millions of per-segment ``PathSegment`` and ``BBox``
+    heap objects on dense vector pages while presenting the full read-only
+    :class:`~collections.abc.Sequence` interface.
+
+    Raises:
+        ValueError: If ``coords.typecode != 'd'``, ``len(coords) != 4 * len(kinds)``,
+            or any kind byte is outside the defined segment kind codes.
+    """
+
+    __slots__ = ("_kinds", "_coords")
+
+    def __init__(self, kinds: bytes, coords: array[float]) -> None:
+        if coords.typecode != "d":
+            raise ValueError(f"coords must have typecode 'd', got {coords.typecode!r}")
+        if len(coords) != 4 * len(kinds):
+            raise ValueError(
+                f"coords length {len(coords)} does not match 4 * {len(kinds)}"
+            )
+        if kinds and max(kinds) >= len(_SEGMENT_KIND_BY_CODE):
+            raise ValueError(f"invalid segment kind code: {max(kinds)}")
+        object.__setattr__(self, "_kinds", bytes(kinds))
+        object.__setattr__(self, "_coords", array("d", coords))
+
+    @classmethod
+    def _from_trusted_buffers(
+        cls, kinds: bytes, coords: array[float]
+    ) -> PackedSegments:
+        """Construct directly from already-validated, unaliased buffers."""
+        instance = cls.__new__(cls)
+        object.__setattr__(instance, "_kinds", kinds)
+        object.__setattr__(instance, "_coords", coords)
+        return instance
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("PackedSegments is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("PackedSegments is immutable")
+
+    def raw_buffers(self) -> tuple[bytes, array[float]]:
+        """Return the backing ``(kinds, coords)`` buffers for read-only scans."""
+        return (self._kinds, self._coords)
+
+    def __len__(self) -> int:
+        return len(self._kinds)
+
+    @overload
+    def __getitem__(self, index: int) -> PathSegment: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> tuple[PathSegment, ...]: ...
+
+    def __getitem__(self, index: int | slice) -> PathSegment | tuple[PathSegment, ...]:
+        count = len(self._kinds)
+        if isinstance(index, slice):
+            return tuple(self[i] for i in range(*index.indices(count)))
+        index = operator.index(index)
+        if index < 0:
+            index += count
+        if index < 0 or index >= count:
+            raise IndexError("PackedSegments index out of range")
+        coords = self._coords
+        offset = index * 4
+        return PathSegment(
+            _SEGMENT_KIND_BY_CODE[self._kinds[index]],
+            (
+                coords[offset],
+                coords[offset + 1],
+                coords[offset + 2],
+                coords[offset + 3],
+            ),
+        )
+
+    def __iter__(self) -> Iterator[PathSegment]:
+        kinds = self._kinds
+        coords = self._coords
+        kind_by_code = _SEGMENT_KIND_BY_CODE
+        offset = 0
+        for code in kinds:
+            yield PathSegment(
+                kind_by_code[code],
+                (
+                    coords[offset],
+                    coords[offset + 1],
+                    coords[offset + 2],
+                    coords[offset + 3],
+                ),
+            )
+            offset += 4
+
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if isinstance(other, PackedSegments):
+            return self._kinds == other._kinds and self._coords == other._coords
+        if isinstance(other, tuple):
+            return len(self._kinds) == len(other) and all(
+                left == right for left, right in zip(self, other, strict=True)
+            )
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(tuple(self))
+
+    def __repr__(self) -> str:
+        if len(self._kinds) <= 8:
+            return repr(tuple(self))
+        return f"PackedSegments({len(self._kinds)} segments)"
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,7 +275,7 @@ class DrawnPath:
     stroke: tuple[float, ...] | None
     stroke_opacity: float | None
     width: float | None
-    segments: tuple[PathSegment, ...]
+    segments: Sequence[PathSegment]
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +331,9 @@ class PageGeometry:
     ``drawings_ok`` is False when drawing inspection failed; ``paths`` is then
     empty. ``unresolved_glyph_blocks`` counts structured-text blocks holding a
     glyph that decoded to no text.
+
+    ``drawn_rules_cache`` memoizes the page's drawn rules
+    (``vector_grid.page_drawn_rules``); ``None`` until first requested.
     """
 
     page_number: int
@@ -196,7 +348,12 @@ class PageGeometry:
     type3_unsafe: bool
     unresolved_glyph_blocks: int
     links: tuple[LinkAnnotation, ...] = ()
+    vector_figures: tuple[VectorFigureBlock, ...] = ()
+    dense_vector_bypassed: bool = field(default=False, compare=False)
     invalid_char_ids: frozenset[int] = field(init=False, repr=False, compare=False)
+    drawn_rules_cache: tuple[Rule, ...] | None = field(
+        init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -208,6 +365,7 @@ class PageGeometry:
                 if not valid_bbox(char.bbox)
             ),
         )
+        object.__setattr__(self, "drawn_rules_cache", None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -462,6 +620,22 @@ class SequenceHeading:
 
 
 @dataclass(frozen=True, slots=True)
+class SidebarHeading:
+    """One displaced-sidebar label the document's sidebar style supports.
+
+    ``text`` is the label with whitespace collapsed (a wrapped label is one
+    label); ``font`` is its dominant bold face and ``x_bucket`` the 24 pt
+    left-edge bucket of its first line, so same-worded text of another face
+    or indent on the page does not borrow the evidence.
+    """
+
+    page_number: int
+    text: str
+    font: str
+    x_bucket: int
+
+
+@dataclass(frozen=True, slots=True)
 class DocumentFontStats:
     """Selected-document font statistics, computed before page dispatch.
 
@@ -470,9 +644,19 @@ class DocumentFontStats:
     ``caption_paragraph_threshold`` samples a statistics-only heading-prepared
     view of the selected document. None means unavailable: captions then stay
     singletons rather than borrowing a page-local spacing estimate.
+    ``heading_base_size`` is the body size by the line-count mode over
+    larger-axis sizes, for heading rules only; 0.0 means unset and reads as
+    ``base_size``. ``sidebar_headings`` are the displaced-sidebar labels the
+    document's sidebar style supports as headings.
     """
 
     base_size: float
     heading_tiers: tuple[tuple[float, ...], ...]
     heading_sequences: frozenset[SequenceHeading] = frozenset()
     caption_paragraph_threshold: float | None = None
+    heading_base_size: float = 0.0
+    sidebar_headings: frozenset[SidebarHeading] = frozenset()
+
+    def __post_init__(self) -> None:
+        if self.heading_base_size <= 0.0:
+            object.__setattr__(self, "heading_base_size", self.base_size)

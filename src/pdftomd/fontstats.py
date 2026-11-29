@@ -2,37 +2,79 @@
 
 from __future__ import annotations
 
+import logging
+import math
 import re
+import struct
+from array import array
 from collections import Counter
-from dataclasses import dataclass, replace
-from typing import Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Protocol
 
-from pdftomd.fonts import is_tex_bold_font
+from pdftomd.fonts import (
+    read_texttrace_sizes,
+    span_axis_size,
+)
 from pdftomd.heading_sequences import (
-    SequenceItem,
+    HeadingSequenceAccumulator,
+    HeadingTiers,
     SequenceLine,
-    find_heading_sequences,
-    mostly_bold,
+    SidebarHeadingAccumulator,
+    SidebarPreCheck,
     sequence_items,
 )
-from pdftomd.page_model import DocumentFontStats
+from pdftomd.page_model import (
+    DocumentFontStats,
+    SequenceHeading,
+    SidebarHeading,
+)
+from pdftomd.text_lines import is_bold_font
 from pdftomd.types import BlockType
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator, Sequence
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
-class _SpacingLine:
-    """An untagged native source line in the statistics-only preparation view."""
+class _StatisticsLine:
+    """One native source line as the font statistics read it.
 
-    page: int
-    baseline: float
-    items: tuple[SequenceItem, ...]
+    ``size`` is the largest ``dict`` size of the line's spans, ``is_bold``
+    whether a non-blank span is bold and ``axis_spans`` the ``(larger-axis
+    size, trimmed text length)`` of each non-blank span (None without the
+    trace read).
+    """
 
-    @property
-    def text(self) -> str:
-        return "".join(item.text for item in self.items).strip()
+    text: str
+    size: float
+    is_bold: bool
+    axis_spans: tuple[tuple[float, int], ...] | None = None
 
 
-def _caption_spacing_threshold(lines: list[_SpacingLine], base: float) -> float:
+class _LineConsumer[LineT](Protocol):
+    """A per-line statistic of the pre-pass.
+
+    The page feed calls :meth:`add` once per line, in reading order, and sets
+    ``failed`` when it raises, after which the feed no longer calls it: the
+    other consumers and the rest of the document are unaffected, and a failed
+    consumer's result is the caller's to discard or default.
+    """
+
+    failed: bool
+
+    def add(self, line: LineT, /) -> None: ...
+
+
+_FLAG_ALL_BOLD = 1
+_FLAG_FIRST_LOWERCASE = 2
+_FLAG_ENDS_TERMINAL = 4
+_SHORT_WORDS = 20
+_WORD_CLAMP = 255
+
+
+class _CaptionSpacing:
     """Port heading-prepared sampling without changing emitted heading inputs.
 
     pdf-inspector ef52f77 preprocess.rs65-147 precedes analysis.rs494-533.
@@ -41,87 +83,154 @@ def _caption_spacing_threshold(lines: list[_SpacingLine], base: float) -> float:
     their original input. Native structure roles are unavailable here, so the
     source's optional tagged-heading branch has no input. Layout and drop-cap
     preprocessing remain native, outside this heading-premerge adaptation.
+
+    The tiers need the document's body size, so the premerge runs in
+    :meth:`threshold`. Until then a line is a compact record: its page,
+    baseline, first item's size, word count, bold and total characters
+    (a merged line's boldness is the sum) and three flags.
     """
-    sizes = sorted(
-        (
-            line.items[0].size
-            for line in lines
-            if line.items[0].size / base >= 1.2 and any(c.isalpha() for c in line.text)
-        ),
-        reverse=True,
+
+    __slots__ = (
+        "_baselines",
+        "_bold_chars",
+        "_chars",
+        "_flags",
+        "_pages",
+        "_sizes",
+        "_tiers",
+        "_words",
+        "failed",
     )
-    if not sizes:
-        sizes = sorted(
-            (
-                line.items[0].size
-                for line in lines
-                if line.items[0].bold
-                and line.items[0].size / base >= 1.05
-                and any(c.isalpha() for c in line.text)
-            ),
-            reverse=True,
+
+    def __init__(self) -> None:
+        self.failed = False
+        self._tiers = HeadingTiers()
+        self._pages = array("i")
+        self._baselines = array("d")
+        self._sizes = array("d")
+        self._words = array("B")
+        self._bold_chars = array("I")
+        self._chars = array("I")
+        self._flags = array("B")
+
+    def add(self, line: SequenceLine) -> None:
+        items = line.items
+        if not items:
+            return
+        first = items[0]
+        text = line.text
+        chars = bold_chars = 0
+        all_bold = True
+        for item in items:
+            length = len(item.text.strip())
+            chars += length
+            if item.bold:
+                bold_chars += length
+            else:
+                all_bold = False
+        flags = _FLAG_ALL_BOLD if all_bold else 0
+        if text[:1].islower():
+            flags |= _FLAG_FIRST_LOWERCASE
+        if text.endswith((".", ":", ";", "!", "?")):
+            flags |= _FLAG_ENDS_TERMINAL
+        self._tiers.add(
+            first.size, bold=first.bold, alpha=any(char.isalpha() for char in text)
         )
-    tiers: list[float] = []
-    for size in sizes:
-        if not any(abs(size - tier) < 0.5 for tier in tiers):
-            tiers.append(size)
-    tiers = tiers[:4]
+        self._pages.append(line.page_number)
+        self._baselines.append(line.y)
+        self._sizes.append(first.size)
+        self._words.append(min(len(text.split()), _WORD_CLAMP))
+        self._bold_chars.append(bold_chars)
+        self._chars.append(chars)
+        self._flags.append(flags)
 
-    def _level(line: _SpacingLine) -> int | None:
-        size = line.items[0].size
-        ratio = size / base
-        if ratio < 1.2 and not (ratio >= 1.05 and mostly_bold(line.items) and tiers):
-            return None
-        for n, tier in enumerate(tiers):
-            if abs(size - tier) < 0.5:
-                return n + 1
-        if ratio < 1.2:
-            return None
-        if tiers:
-            return min(len(tiers) + 1, 4) if ratio >= 1.5 else None
-        if ratio >= 2:
-            return 1
-        if ratio >= 1.5:
-            return 2
-        return 3 if ratio >= 1.25 else 4
+    def threshold(self, base: float) -> float:
+        """Return the paragraph-gap threshold of the prepared (premerged) lines."""
+        level = self._tiers.level_function(base)
+        gaps: array[float] = array("d")
+        pages, baselines, sizes = self._pages, self._baselines, self._sizes
+        words, bold_chars, chars, flags = (
+            self._words,
+            self._bold_chars,
+            self._chars,
+            self._flags,
+        )
+        started = False
+        head_page = 0
+        head_baseline = head_size = 0.0
+        head_words = head_bold = head_chars = 0
+        head_all_bold = head_terminal = False
+        head_level: int | None = None
+        for index in range(len(pages)):
+            page, baseline, size = pages[index], baselines[index], sizes[index]
+            line_flags = flags[index]
+            line_level = level(
+                size, chars[index] > 0 and bold_chars[index] * 2 >= chars[index]
+            )
+            if started:
+                gap = baseline - head_baseline
+                if (
+                    head_page == page
+                    and head_words + words[index] <= _SHORT_WORDS
+                    and self._joins(
+                        head_level,
+                        line_level,
+                        gap,
+                        size,
+                        head_all_bold,
+                        head_terminal,
+                        line_flags,
+                    )
+                ):
+                    head_words += words[index]
+                    head_bold += bold_chars[index]
+                    head_chars += chars[index]
+                    head_all_bold = head_all_bold and bool(line_flags & _FLAG_ALL_BOLD)
+                    head_terminal = bool(line_flags & _FLAG_ENDS_TERMINAL)
+                    head_level = level(
+                        head_size, head_chars > 0 and head_bold * 2 >= head_chars
+                    )
+                    continue
+                if head_page == page and 0 < gap < base * 10:
+                    gaps.append(gap)
+            started = True
+            head_page, head_baseline, head_size = page, baseline, size
+            head_words, head_bold, head_chars = (
+                words[index],
+                bold_chars[index],
+                chars[index],
+            )
+            head_all_bold = bool(line_flags & _FLAG_ALL_BOLD)
+            head_terminal = bool(line_flags & _FLAG_ENDS_TERMINAL)
+            head_level = line_level
+        if len(gaps) < 5:
+            return base * 1.8
+        return max(sorted(gaps)[len(gaps) // 2] * 1.3, base * 1.5)
 
-    prepared: list[_SpacingLine] = []
-    for line in lines:
-        if prepared:
-            previous = prepared[-1]
-            gap = line.baseline - previous.baseline
-            previous_level, line_level = _level(previous), _level(line)
-            short = len(previous.text.split()) + len(line.text.split()) <= 20
-            same_page = previous.page == line.page
-            tiered = (
-                line_level is not None
-                and line_level == previous_level
-                and 0 < gap < line.items[0].size * 2
-            )
-            lowercase = (
-                previous_level is None
-                and line_level is None
-                and all(item.bold for item in previous.items + line.items)
-                and 0 < gap < line.items[0].size * 1.6
-                and line.text[:1].islower()
-                and not previous.text.endswith((".", ":", ";", "!", "?"))
-            )
-            if same_page and short and (tiered or lowercase):
-                first = replace(line.items[0], text=" " + line.items[0].text.lstrip())
-                prepared[-1] = replace(
-                    previous, items=previous.items + (first,) + line.items[1:]
-                )
-                continue
-        prepared.append(line)
-    gaps = [
-        following.baseline - previous.baseline
-        for previous, following in zip(prepared, prepared[1:], strict=False)
-        if previous.page == following.page
-        and 0 < following.baseline - previous.baseline < base * 10
-    ]
-    if len(gaps) < 5:
-        return base * 1.8
-    return max(sorted(gaps)[len(gaps) // 2] * 1.3, base * 1.5)
+    @staticmethod
+    def _joins(
+        head_level: int | None,
+        line_level: int | None,
+        gap: float,
+        size: float,
+        head_all_bold: bool,
+        head_terminal: bool,
+        line_flags: int,
+    ) -> bool:
+        """Whether a line of the same page joins the prepared line before it."""
+        tiered = (
+            line_level is not None and line_level == head_level and 0 < gap < size * 2
+        )
+        lowercase = (
+            head_level is None
+            and line_level is None
+            and head_all_bold
+            and bool(line_flags & _FLAG_ALL_BOLD)
+            and 0 < gap < size * 1.6
+            and bool(line_flags & _FLAG_FIRST_LOWERCASE)
+            and not head_terminal
+        )
+        return tiered or lowercase
 
 
 def is_purely_numeric(text: str) -> bool:
@@ -130,6 +239,127 @@ def is_purely_numeric(text: str) -> bool:
     if not stripped:
         return True
     return not any(c.isalpha() for c in stripped)
+
+
+_PROSE_WORD = re.compile(r"\b[a-z]{3,}\b")
+_WHITESPACE = re.compile(r"\s+")
+
+
+def _cluster_sizes(
+    sizes_to_cluster: Iterable[float], tolerance: float, max_tiers: int
+) -> list[list[float]]:
+    """Cluster distinct sizes within ``tolerance``, largest first, into ``max_tiers`` tiers."""
+    clusters: list[list[float]] = []
+    for s in sorted(set(sizes_to_cluster), reverse=True):
+        placed = False
+        for cluster in clusters:
+            if abs(cluster[0] - s) <= tolerance or abs(cluster[-1] - s) <= tolerance:
+                cluster.append(s)
+                placed = True
+                break
+        if not placed and len(clusters) < max_tiers:
+            clusters.append([s])
+    return clusters
+
+
+class _FontSizeAccumulator:
+    """Body size and heading tiers from lines, one line at a time.
+
+    Keeps character counts per size (rounded to a tenth), the line and
+    character counts of prose candidate lines per size, and the distinct raw
+    sizes of non-numeric lines (and of those that are bold); no line. The
+    three counters stay separate because ties between sizes go to the size met
+    first, and that order differs between them.
+    """
+
+    __slots__ = (
+        "_bold_sizes",
+        "_candidate_chars",
+        "_candidate_lines",
+        "_size_chars",
+        "_sizes",
+        "failed",
+    )
+
+    def __init__(self) -> None:
+        self.failed = False
+        self._size_chars: Counter[float] = Counter()
+        self._candidate_lines: Counter[float] = Counter()
+        self._candidate_chars: Counter[float] = Counter()
+        self._sizes: set[float] = set()
+        self._bold_sizes: set[float] = set()
+
+    def add(self, line: _StatisticsLine) -> None:
+        text = line.text
+        size = round(line.size, 1)
+        chars = len(_WHITESPACE.sub("", text))
+        if chars:
+            self._size_chars[size] += chars
+        stripped = text.strip()
+        if len(stripped) >= 30 and len(_PROSE_WORD.findall(stripped)) >= 3:
+            self._candidate_lines[size] += 1
+            self._candidate_chars[size] += chars
+        if not is_purely_numeric(text):
+            self._sizes.add(line.size)
+            if line.is_bold:
+                self._bold_sizes.add(line.size)
+
+    def base_size(self) -> float:
+        """Estimate the body size, recalibrating to larger prose lines (Stage 1)."""
+        size_chars = self._size_chars
+        if not size_chars:
+            return 10.0
+        base_size = max(size_chars, key=lambda s: size_chars[s])
+        candidates = sum(self._candidate_lines.values())
+        if candidates:
+            above = [s for s in self._candidate_lines if s > base_size + 0.25]
+            lines_above = sum(self._candidate_lines[s] for s in above)
+            if lines_above / candidates >= 0.3:
+                prose = {s: self._candidate_chars[s] for s in above}
+                if prose:
+                    recalibrated = max(prose, key=lambda s: prose[s])
+                    if recalibrated > base_size:
+                        base_size = recalibrated
+        return base_size
+
+    def heading_tiers(
+        self,
+        base_size: float,
+        *,
+        tolerance: float = 0.5,
+        max_tiers: int = 4,
+        heading_ratio: float = 1.2,
+    ) -> list[list[float]]:
+        """Cluster the heading sizes into ordered tiers (Stage 2)."""
+        if base_size <= 0:
+            return []
+        limit = heading_ratio - 1e-4
+        candidates = [s for s in self._sizes if s / base_size >= limit]
+        bold = [s for s in self._bold_sizes if s / base_size >= 0.99]
+        if candidates:
+            return _cluster_sizes(
+                candidates + [s for s in bold if s / base_size < limit],
+                tolerance,
+                max_tiers,
+            )
+        if bold:
+            return _cluster_sizes(bold, tolerance, max_tiers)
+        return []
+
+
+def _statistics_lines(items: Iterable[Any]) -> Iterator[_StatisticsLine]:
+    """Read item dicts (``text``, ``size``, ``is_bold``) as lines, skipping unreadable ones."""
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        raw_size = item.get("size")
+        if raw_size is None:
+            continue
+        try:
+            size = float(raw_size)
+        except (ValueError, TypeError):
+            continue
+        yield _StatisticsLine(item.get("text") or "", size, bool(item.get("is_bold")))
 
 
 def discover_base_font_size(items: list[dict[str, Any]]) -> float:
@@ -146,65 +376,188 @@ def discover_base_font_size(items: list[dict[str, Any]]) -> float:
     Returns:
         float: Estimated base font size in points (e.g. 10.0).
     """
-    if not items:
-        return 10.0
+    accumulator = _FontSizeAccumulator()
+    for line in _statistics_lines(items):
+        accumulator.add(line)
+    return accumulator.base_size()
 
-    size_counts: Counter[float] = Counter()
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        text = item.get("text") or ""
-        raw_size = item.get("size")
-        if raw_size is None:
-            continue
+
+_SINGLE = struct.Struct("f")
+_MIN_FIRST_ITEM_SIZE = 9.0
+
+
+def _tenths(size: float) -> float:
+    """Return ``size * 10`` in single precision, as the peer's ``f32`` sizes do."""
+    (value,) = _SINGLE.unpack(_SINGLE.pack(size))
+    (scaled,) = _SINGLE.unpack(_SINGLE.pack(value * 10.0))
+    return float(scaled)
+
+
+def _starts_not_upper(word: str) -> bool:
+    """Whether a word's first letter is not uppercase (uncased scripts count)."""
+    first = next((char for char in word if char.isalpha()), None)
+    return first is not None and not first.isupper()
+
+
+def _dominant_axis_size(spans: Iterable[tuple[float, int]]) -> float | None:
+    """Port pdf-inspector ``dominant_font_size`` (heading.rs L65-L78).
+
+    Spans are ``(axis size, trimmed text length)``; weights are character
+    counts (at least 1) per size bucket of a tenth of a point, and ties go
+    to the larger size.
+    """
+    weights: dict[int, int] = {}
+    for size, length in spans:
+        bucket = math.floor(_tenths(size) + 0.5)
+        weights[bucket] = weights.get(bucket, 0) + max(length, 1)
+    if not weights:
+        return None
+    return max(weights.items(), key=lambda item: (item[1], item[0]))[0] / 10.0
+
+
+def _has_letters(text: str, count: int) -> bool:
+    """Whether ``text`` has at least ``count`` alphabetic characters."""
+    found = 0
+    for char in text:
+        if char.isalpha():
+            found += 1
+            if found >= count:
+                return True
+    return False
+
+
+class _HeadingBaseAccumulator:
+    """The heading-only body size from lines, one line at a time.
+
+    Ports pdf-inspector ``calculate_font_stats`` and ``correct_base_size``
+    (analysis.rs L61-L91 and L617-L690). Keeps votes per raw first-item size
+    and, per dominant larger-axis size (a multiple of a tenth of a point),
+    the text lines and the wordy ones; the tenths keys and the promotion test
+    against the mode are applied by :meth:`heading_base_size`, once the mode
+    is known. ``wordy_floor`` is the smallest dominant size whose wordiness
+    is read: the mode never falls under 9 pt, so a line under that cannot be
+    promoted to 1.2x it.
+    """
+
+    __slots__ = (
+        "_dominant",
+        "_first",
+        "_text_lines",
+        "_wordy",
+        "_wordy_floor",
+        "failed",
+    )
+
+    def __init__(self, wordy_floor: float = _MIN_FIRST_ITEM_SIZE) -> None:
+        self.failed = False
+        self._wordy_floor = wordy_floor
+        self._first: Counter[float] = Counter()
+        self._dominant: Counter[float] = Counter()
+        self._wordy: Counter[float] = Counter()
+        self._text_lines = 0
+
+    def add(self, line: _StatisticsLine) -> None:
+        spans = line.axis_spans or ()
+        if spans and spans[0][0] >= _MIN_FIRST_ITEM_SIZE:
+            self._first[spans[0][0]] += 1
+        text = line.text.strip()
+        if not _has_letters(text, 3):
+            return
+        size = _dominant_axis_size(spans)
+        if size is None:
+            return
+        self._text_lines += 1
+        self._dominant[size] += 1
+        if size >= self._wordy_floor:
+            words = text.split()
+            prose_words = sum(1 for word in words if _starts_not_upper(word))
+            if len(words) >= 6 or (len(text) >= 30 and prose_words * 2 >= len(words)):
+                self._wordy[size] += 1
+
+    def first_item_mode(self) -> float:
+        """Port ``calculate_font_stats``: one vote per line for its first item's size.
+
+        Sizes are truncated to tenths and sizes under 9.0 are ignored; ties
+        go to the smaller size and no vote gives 12.0.
+        """
+        counts: Counter[int] = Counter()
+        for first, votes in self._first.items():
+            counts[int(_tenths(first))] += votes
+        if not counts:
+            return 12.0
+        return max(counts.items(), key=lambda entry: (entry[1], -entry[0]))[0] / 10.0
+
+    def correct(self, base_size: float) -> float:
+        """Port ``correct_base_size``.
+
+        Adopts the dominant promoted size as the body size when a third of the
+        text lines clear 1.2x and at least half of the lines at that size read
+        as running prose.
+        """
+        promoted: Counter[int] = Counter()
+        wordy: Counter[int] = Counter()
+        for size, lines in self._dominant.items():
+            if size / base_size < 1.2:
+                continue
+            key = math.floor(_tenths(size) + 0.5)
+            promoted[key] += lines
+            wordy[key] += self._wordy[size]
+        if self._text_lines < 8 or sum(promoted.values()) * 3 < self._text_lines:
+            return base_size
+        corrected_key = max(promoted.items(), key=lambda entry: (entry[1], -entry[0]))[
+            0
+        ]
+        if wordy[corrected_key] * 2 < promoted[corrected_key]:
+            return base_size
+        return corrected_key / 10.0
+
+    def heading_base_size(self) -> float:
+        """The body size heading rules compare against; 0.0 when it cannot be computed."""
+        if self.failed:
+            return 0.0
         try:
-            size = round(float(raw_size), 1)
-        except (ValueError, TypeError):
-            continue
-        chars = len(re.sub(r"\s+", "", text))
-        if chars == 0:
-            continue
-        size_counts[size] += chars
+            return self.correct(self.first_item_mode())
+        except Exception:  # noqa: BLE001 - advisory statistic; never fail the read
+            return 0.0
 
-    if not size_counts:
-        return 10.0
 
-    base_size = max(size_counts, key=lambda s: size_counts[s])
-
-    # Footnote correction:
-    # Inspect lines with >= 30 characters containing standard lowercase prose words
-    candidate_lines: list[tuple[float, str, int]] = []
+def _heading_base_accumulator(
+    items: list[dict[str, Any]], wordy_floor: float
+) -> _HeadingBaseAccumulator:
+    accumulator = _HeadingBaseAccumulator(wordy_floor)
     for item in items:
-        if not isinstance(item, dict):
-            continue
-        text = item.get("text") or ""
-        stripped = text.strip()
-        if len(stripped) < 30:
-            continue
-        raw_size = item.get("size")
-        if raw_size is None:
-            continue
-        try:
-            size = round(float(raw_size), 1)
-        except (ValueError, TypeError):
-            continue
-        words = re.findall(r"\b[a-z]{3,}\b", stripped)
-        if len(words) >= 3:
-            chars = len(re.sub(r"\s+", "", stripped))
-            candidate_lines.append((size, stripped, chars))
+        # The heading base reads only the text and the larger-axis spans.
+        accumulator.add(
+            _StatisticsLine(str(item["text"]), 0.0, False, tuple(item["axis_spans"]))
+        )
+    return accumulator
 
-    if candidate_lines:
-        lines_above = [cl for cl in candidate_lines if cl[0] > base_size + 0.25]
-        if len(lines_above) / len(candidate_lines) >= 0.3:
-            prose_counts: Counter[float] = Counter()
-            for cl_size, _, cl_chars in lines_above:
-                prose_counts[cl_size] += cl_chars
-            if prose_counts:
-                recalibrated = max(prose_counts, key=lambda s: prose_counts[s])
-                if recalibrated > base_size:
-                    base_size = recalibrated
 
-    return base_size
+def correct_base_size(items: list[dict[str, Any]], base_size: float) -> float:
+    """Port pdf-inspector ``correct_base_size`` (analysis.rs L617-L690).
+
+    Adopts the dominant promoted size as the body size when a third of the
+    text lines clear 1.2x and at least half of the lines at that size read
+    as running prose.
+    """
+    return _heading_base_accumulator(items, -math.inf).correct(base_size)
+
+
+def discover_heading_base_size(items: list[dict[str, Any]]) -> float:
+    """Return the body size heading rules compare against (heading statistics only).
+
+    The peer's line-count first-item mode over larger-axis sizes, then
+    :func:`correct_base_size`. Unlike :func:`discover_base_font_size` this is
+    not character-weighted, so a few larger long lines (dot-leader contents
+    entries) do not outvote the body. Returns 0.0 (read as ``base_size``)
+    when it cannot be computed.
+    """
+    try:
+        return _heading_base_accumulator(
+            items, _MIN_FIRST_ITEM_SIZE
+        ).heading_base_size()
+    except Exception:  # noqa: BLE001 - advisory statistic; never fail the read
+        return 0.0
 
 
 def cluster_heading_tiers(
@@ -240,84 +593,94 @@ def cluster_heading_tiers(
     if not items_or_sizes or base_size <= 0:
         return []
 
-    sizes_to_cluster: list[float] = []
+    if isinstance(items_or_sizes[0], dict):
+        accumulator = _FontSizeAccumulator()
+        for line in _statistics_lines(items_or_sizes):
+            accumulator.add(line)
+        return accumulator.heading_tiers(
+            base_size,
+            tolerance=tolerance,
+            max_tiers=max_tiers,
+            heading_ratio=heading_ratio,
+        )
 
-    if items_or_sizes and isinstance(items_or_sizes[0], dict):
-        cand_sizes: list[float] = []
-        bold_cand_sizes: list[float] = []
-        for item in items_or_sizes:
-            if not isinstance(item, dict):
-                continue
-            text = item.get("text") or ""
-            if is_purely_numeric(text):
-                continue
-            raw_size = item.get("size")
-            if raw_size is None:
-                continue
-            try:
-                sz = float(raw_size)
-            except (ValueError, TypeError):
-                continue
-            ratio = sz / base_size
-            if ratio >= heading_ratio - 1e-4:
-                cand_sizes.append(sz)
-            if item.get("is_bold") and ratio >= 0.99:
-                bold_cand_sizes.append(sz)
-        if cand_sizes:
-            sizes_to_cluster = cand_sizes + [
-                s
-                for s in bold_cand_sizes
-                if s / base_size < heading_ratio - 1e-4 and s / base_size >= 0.99
-            ]
-        elif bold_cand_sizes:
-            sizes_to_cluster = bold_cand_sizes
-        else:
-            return []
-    else:
-        raw_sizes = [float(s) for s in items_or_sizes if isinstance(s, (int, float))]
-        cand = [s for s in raw_sizes if s / base_size >= heading_ratio - 1e-4]
-        if cand:
-            sizes_to_cluster = cand
-        else:
-            bold_cand = [s for s in raw_sizes if s / base_size >= bold_ratio - 1e-4]
-            if bold_cand:
-                sizes_to_cluster = bold_cand
-            else:
-                return []
+    raw_sizes = [float(s) for s in items_or_sizes if isinstance(s, (int, float))]
+    cand = [s for s in raw_sizes if s / base_size >= heading_ratio - 1e-4]
+    if cand:
+        return _cluster_sizes(cand, tolerance, max_tiers)
+    bold_cand = [s for s in raw_sizes if s / base_size >= bold_ratio - 1e-4]
+    return _cluster_sizes(bold_cand, tolerance, max_tiers) if bold_cand else []
 
-    unique_sorted = sorted(set(sizes_to_cluster), reverse=True)
-    clusters: list[list[float]] = []
-    for s in unique_sorted:
-        placed = False
-        for cluster in clusters:
-            if abs(cluster[0] - s) <= tolerance or abs(cluster[-1] - s) <= tolerance:
-                cluster.append(s)
-                placed = True
-                break
-        if not placed and len(clusters) < max_tiers:
-            clusters.append([s])
 
-    return clusters
+_STORE_SHRINK_PAGES = 50
+
+
+def _shrink_mupdf_store() -> None:
+    """Release MuPDF's cached page resources (an advisory memory bound, never an error)."""
+    try:
+        import pymupdf
+
+        pymupdf.TOOLS.store_shrink(100)
+    except Exception:  # noqa: BLE001 - memory hygiene only; contain any backend failure
+        return
+
+
+def _warn_degraded(statistics: list[str]) -> None:
+    """Log that failed statistics degrade the document to the default body font size."""
+    logger.warning(
+        "Document font statistics calculation failed (%s); degrading to default body font size",
+        ", ".join(statistics),
+    )
+
+
+def _dispatch[LineT](consumers: Sequence[_LineConsumer[LineT]], line: LineT) -> None:
+    """Give a line to each consumer that has not failed; a raise fails only its consumer."""
+    for consumer in consumers:
+        if consumer.failed:
+            continue
+        try:
+            consumer.add(line)
+        except Exception:  # noqa: BLE001 - one statistic failing must not end the read
+            consumer.failed = True
+            logger.debug(
+                "A per-line statistic failed: %s",
+                type(consumer).__name__,
+                exc_info=True,
+            )
 
 
 def _read_document_lines(
-    doc: Any, page_numbers: list[int] | None, *, sequences: bool
-) -> tuple[list[dict[str, Any]], list[SequenceLine], list[_SpacingLine]]:
-    """Read each selected page's structured-text lines once.
+    doc: Any,
+    page_numbers: list[int] | None,
+    statistics: Sequence[_LineConsumer[_StatisticsLine]],
+    sequences: Sequence[_LineConsumer[SequenceLine]],
+    *,
+    axis_sizes: bool = False,
+) -> None:
+    """Read each selected page's structured-text lines once and feed the consumers.
 
-    Returns the per-line font-statistics items and, with ``sequences``, the
-    same lines' spans for the numbered heading-sequence pass, so that pass
-    needs no read of its own.
+    Each line goes first to the ``statistics`` consumers (text, size, boldness
+    and, with ``axis_sizes``, larger-axis spans) and then, when there are
+    ``sequences`` consumers, as a numbered-sequence line (its spans and
+    baseline) to those. No line is kept here, so a document's resident cost is
+    what its consumers keep. A page that fails to read or convert is skipped
+    from the failing line on, and the lines before it stay fed. With
+    ``axis_sizes``, one ``get_texttrace`` read per page gives every span a
+    larger-axis size (``axis_size`` key, joined by the span's origin) and each
+    line its ``axis_spans``; that read is guarded on its own, so a failure
+    keeps the page with ``dict`` sizes. MuPDF's resource store is shrunk every
+    ``_STORE_SHRINK_PAGES`` pages so a long document's native cache does not
+    accumulate during the read.
     """
-    line_items: list[dict[str, Any]] = []
-    sequence_lines: list[SequenceLine] = []
-    spacing_lines: list[_SpacingLine] = []
     selected_pages = page_numbers or list(range(1, len(doc) + 1))
 
-    for page_number in selected_pages:
+    for processed, page_number in enumerate(selected_pages):
+        if processed and processed % _STORE_SHRINK_PAGES == 0:
+            _shrink_mupdf_store()
         try:
             page = doc[page_number - 1]
             d = page.get_text("dict")
+            trace_sizes = read_texttrace_sizes(page) if axis_sizes else {}
             for b in d.get("blocks", []):
                 if b.get("type", BlockType.TEXT) != BlockType.TEXT:
                     continue
@@ -328,79 +691,211 @@ def _read_document_lines(
                     text = "".join(s.get("text", "") for s in spans).strip()
                     if not text:
                         continue
+                    if axis_sizes:
+                        for s in spans:
+                            size = s.get("size", 10.0)
+                            origin = s.get("origin")
+                            s["axis_size"] = (
+                                size
+                                if origin is None
+                                else span_axis_size(trace_sizes, origin, size)
+                            )
                     dominant_size = max(
                         (s.get("size", 10.0) for s in spans), default=10.0
                     )
 
-                    def _is_s_bold(s: dict[str, Any]) -> bool:
-                        fl = s.get("flags", 0)
-                        fnt = s.get("font", "").lower()
-                        if fl & 16:
-                            return True
-                        if any(
-                            w in fnt
-                            for w in ("bold", "black", "heavy", "semibold", "bld")
-                        ):
-                            return True
-                        return is_tex_bold_font(s.get("font", ""))
-
                     is_bold = any(
-                        _is_s_bold(s) for s in spans if s.get("text", "").strip()
+                        is_bold_font(s.get("font", ""), s.get("flags", 0))
+                        for s in spans
+                        if s.get("text", "").strip()
                     )
-                    line_items.append(
-                        {
-                            "text": text,
-                            "size": dominant_size,
-                            "is_bold": is_bold,
-                            "bbox": line.get("bbox", (0, 0, 0, 0)),
-                            "page": page_number,
-                        }
+                    axis_spans = (
+                        tuple(
+                            (s["axis_size"], len(s.get("text", "").strip()))
+                            for s in spans
+                            if s.get("text", "").strip()
+                        )
+                        if axis_sizes
+                        else None
+                    )
+                    _dispatch(
+                        statistics,
+                        _StatisticsLine(text, dominant_size, is_bold, axis_spans),
                     )
                     if sequences:
                         items = sequence_items(spans)
-                        sequence_lines.append(SequenceLine(page_number, items))
                         if items:
                             first = next(s for s in spans if s.get("text", "").strip())
-                            spacing_lines.append(
-                                _SpacingLine(
-                                    page_number, float(first["origin"][1]), items
-                                )
+                            baseline = float(first["origin"][1])
+                            _dispatch(
+                                sequences, SequenceLine(page_number, items, baseline)
                             )
+                        else:
+                            _dispatch(sequences, SequenceLine(page_number, items))
         except Exception:
             continue
 
-    return line_items, sequence_lines, spacing_lines
+
+@dataclass(frozen=True, slots=True)
+class _FirstReading:
+    """What the first read of the document fixes."""
+
+    base_size: float
+    heading_tiers: list[list[float]]
+    sequences: frozenset[SequenceHeading]
+    caption_threshold: float
+    sidebar_possible: bool
+    heading_base_size: float
+    sidebars: SidebarHeadingAccumulator | None
+
+
+def _first_reading(
+    doc: Any,
+    page_numbers: list[int] | None,
+    *,
+    axis_sizes: bool,
+    gated: bool,
+) -> _FirstReading | None:
+    """Read the document once and return its statistics (None when the read fails).
+
+    Gated, the read is trace-free and feeds the sidebar pre-check; ungated, it
+    feeds the sidebar labels' accumulator (:class:`SidebarHeadingAccumulator`)
+    and, with ``axis_sizes``, reads the heading base size in the same pass.
+    The other accumulators are released when this returns.
+    """
+    sizes = _FontSizeAccumulator()
+    sequence_evidence = HeadingSequenceAccumulator()
+    caption = _CaptionSpacing()
+    heading_base = _HeadingBaseAccumulator() if axis_sizes and not gated else None
+    pre_check = SidebarPreCheck() if gated else None
+    sidebars = None if gated else SidebarHeadingAccumulator()
+    statistics: list[_LineConsumer[_StatisticsLine]] = [sizes]
+    if heading_base is not None:
+        statistics.append(heading_base)
+    sequences: list[_LineConsumer[SequenceLine]] = [sequence_evidence, caption]
+    if pre_check is not None:
+        sequences.append(pre_check)
+    if sidebars is not None:
+        sequences.append(sidebars)
+    try:
+        _read_document_lines(
+            doc,
+            page_numbers,
+            statistics,
+            sequences,
+            axis_sizes=axis_sizes and not gated,
+        )
+    except Exception:
+        return None
+    failed = [
+        name
+        for name, consumer in (
+            ("body size and heading tiers", sizes),
+            ("caption spacing", caption),
+        )
+        if consumer.failed
+    ]
+    if failed:
+        _warn_degraded(failed)
+        return None
+    sidebar_possible = True
+    if pre_check is not None and not pre_check.failed:
+        try:
+            sidebar_possible = pre_check.finish()
+        except Exception:
+            sidebar_possible = True
+    base_size = sizes.base_size()
+    found: frozenset[SequenceHeading] = frozenset()
+    if not sequence_evidence.failed:
+        try:
+            found = sequence_evidence.finish(base_size)
+        except Exception:
+            found = frozenset()
+    return _FirstReading(
+        base_size,
+        sizes.heading_tiers(base_size),
+        found,
+        caption.threshold(base_size),
+        sidebar_possible,
+        heading_base.heading_base_size() if heading_base is not None else 0.0,
+        sidebars,
+    )
+
+
+def _second_reading(
+    doc: Any, page_numbers: list[int] | None
+) -> tuple[float, SidebarHeadingAccumulator] | None:
+    """Read the larger-axis sizes: the heading base size and the sidebar labels' evidence."""
+    heading_base = _HeadingBaseAccumulator()
+    sidebars = SidebarHeadingAccumulator()
+    try:
+        _read_document_lines(
+            doc, page_numbers, [heading_base], [sidebars], axis_sizes=True
+        )
+    except Exception:
+        return None
+    return heading_base.heading_base_size(), sidebars
 
 
 def extract_document_statistics(
     doc: Any,
     page_numbers: list[int] | None = None,
+    *,
+    axis_sizes: bool = False,
+    gate_axis_sizes: bool = False,
 ) -> DocumentFontStats:
-    """Return the selected pages' font statistics and numbered heading sequences.
+    """Return the selected pages' font statistics and heading sequences.
 
-    One structured-text read per page feeds the body size, the heading tiers
-    and :func:`find_heading_sequences`. A failed sequence pass degrades to no
-    sequences; a failed read degrades as :func:`extract_document_font_stats`.
+    One structured-text read per page feeds the body size, the heading tiers,
+    the heading sequences and the sidebar labels through per-line accumulators
+    (see :func:`find_heading_sequences` and :func:`find_sidebar_headings`), so no
+    line object is held for any statistic beyond the sidebar rule's open wrap
+    window (up to about 20 joined ranges' items in ``_OpenRange.items``): it
+    keeps compact per-line records (:class:`SidebarHeadingAccumulator`) and applies its
+    premerge and tests once the base size is known. A failed sequence or
+    sidebar pass degrades to none; a failed read degrades as
+    :func:`extract_document_font_stats`.
+
+    ``axis_sizes`` adds one ``get_texttrace`` read per page for the heading
+    base size (see :func:`discover_heading_base_size`) and the sidebar rule's
+    larger-axis sizes. It is off by default because the extra read slows every
+    extraction. Without it ``heading_base_size`` reads as ``base_size`` and
+    sidebar sizes are ``dict`` sizes. With ``gate_axis_sizes`` the document is
+    first read without the trace and the trace read happens only when
+    :func:`may_have_sidebar_headings` passes (a second read of the pages);
+    otherwise the result is the trace-free one, with no sidebar labels, which
+    is the rule's result for that document at any sizes. Only the sidebar rule
+    and the heading base size read larger-axis sizes, so the trace-free read
+    already fixes the body size, tiers, sequences and caption spacing; its
+    accumulators are released before the trace read so two document reads are
+    never resident at once.
     """
     if doc is None:
         return DocumentFontStats(10.0, ())
-    try:
-        line_items, sequence_lines, spacing_lines = _read_document_lines(
-            doc, page_numbers, sequences=True
-        )
-    except Exception:
+    gated = axis_sizes and gate_axis_sizes
+    first = _first_reading(doc, page_numbers, axis_sizes=axis_sizes, gated=gated)
+    if first is None:
         return DocumentFontStats(10.0, ())
-    base_size = discover_base_font_size(line_items)
-    heading_tiers = cluster_heading_tiers(line_items, base_size)
-    try:
-        sequences = find_heading_sequences(sequence_lines, base_size)
-    except Exception:
-        sequences = frozenset()
+    heading_base_size = first.heading_base_size
+    evidence = first.sidebars
+    if gated and first.sidebar_possible:
+        second = _second_reading(doc, page_numbers)
+        if second is None:
+            return DocumentFontStats(10.0, ())
+        heading_base_size, evidence = second
+    sidebars: frozenset[SidebarHeading] = frozenset()
+    if evidence is not None:
+        try:
+            sidebars = evidence.finish(heading_base_size or first.base_size)
+        except Exception:
+            sidebars = frozenset()
     return DocumentFontStats(
-        base_size,
-        tuple(tuple(tier) for tier in heading_tiers),
-        sequences,
-        _caption_spacing_threshold(spacing_lines, base_size),
+        first.base_size,
+        tuple(tuple(tier) for tier in first.heading_tiers),
+        first.sequences,
+        first.caption_threshold,
+        heading_base_size,
+        sidebars,
     )
 
 
@@ -411,19 +906,23 @@ def extract_document_font_stats(
     """Discover document-wide base font size and cluster heading tiers from a PyMuPDF document."""
     if doc is None:
         return 10.0, []
+    sizes = _FontSizeAccumulator()
     try:
-        line_items, _, _ = _read_document_lines(doc, page_numbers, sequences=False)
+        _read_document_lines(doc, page_numbers, [sizes], [])
     except Exception:
         return 10.0, []
-
-    base_size = discover_base_font_size(line_items)
-    heading_tiers = cluster_heading_tiers(line_items, base_size)
-    return base_size, heading_tiers
+    if sizes.failed:
+        _warn_degraded(["body size and heading tiers"])
+        return 10.0, []
+    base_size = sizes.base_size()
+    return base_size, sizes.heading_tiers(base_size)
 
 
 __all__ = [
     "cluster_heading_tiers",
+    "correct_base_size",
     "discover_base_font_size",
+    "discover_heading_base_size",
     "extract_document_font_stats",
     "extract_document_statistics",
     "is_purely_numeric",
