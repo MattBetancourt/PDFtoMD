@@ -7,104 +7,20 @@ Local-first Python library and CLI for converting PDFs into layout-aware Markdow
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-475569?style=flat-square)](LICENSE)
 [![Packaging CI](https://img.shields.io/github/actions/workflow/status/MattBetancourt/PDFtoMD/ci.yml?style=flat-square&label=packaging%20ci)](https://github.com/MattBetancourt/PDFtoMD/actions/workflows/ci.yml)
 
-[Overview](#overview) · [Capabilities](#capabilities) · [Install](#install) · [Usage](#usage) · [Benchmarks](#benchmarks-and-trade-offs) · [Limitations](#limitations) · [License](#license)
+[Benchmarks](#benchmarks-and-trade-offs) · [Architecture](#architecture) · [Output](#what-the-output-looks-like) · [Install](#install) · [Usage](#usage) · [Limitations](#limitations) · [License](#license)
 
 ## Overview
 
-PDFtoMD converts PDFs into structured Markdown on local CPU without external API calls, GPUs, or neural layout models. Designed for RAG ingestion and privacy-sensitive document pipelines, it reconstructs reading order, headings, lists, and tables directly from embedded PDF geometry via PyMuPDF. On the 200-document OpenDataLoader benchmark, PDFtoMD 0.3.51 scores 0.902 overall, leading evaluated peers on text sequence and heading-grouping fidelity without ML layout models while trailing Docling on complex borderless tables.
+PDFtoMD converts digital PDFs into structured Markdown on local CPU using deterministic PyMuPDF geometry for RAG ingestion and privacy-sensitive document pipelines.
 
-When a document contains Type3 fonts, unmapped glyphs, or image-only pages, PDFtoMD surfaces inline HTML warning comments in the Markdown output (and diagnostics on `stderr` in the CLI) instead of silently dropping or guessing text. Optional whole-page OCR runs locally with Tesseract or RapidOCR.
-
-## Capabilities
-
-- **Embedded-text layout and reading order:** Reconstructs multi-column reading flow, paragraphs, lists, and font-tier headings from native PDF geometry.
-- **Table extraction:** Converts ruled, shaded, and structured grids into Markdown tables inline, or exports detected tables as collision-safe CSV files (`--tables-output`).
-- **Native HTTP(S) link preservation:** Preserves external HTTP(S) link annotations as Markdown `[label](url)` links.
-- **Raster and dense vector figure export:** With `--images-output`, exports embedded raster images (discarding icons smaller than 30 units) and renders clustered dense vector figures as cropped PNGs, while bounding vector-path inspection so complex drawings do not stall text extraction; optionally generates image contact sheets (`--contact-sheet`).
-- **Full-page PNG rendering:** Renders selected pages as standalone PNGs via `--render-pages` and `--dpi` for visual verification without emitting Markdown.
-- **Optional local OCR:** Supports opt-in fallback OCR (`--ocr-fallback`) for missing or corrupted text and forced whole-page OCR (`--force-ocr`) via local Tesseract (default) or RapidOCR (`--ocr-engine rapid`).
-- **Preflight inspection and reliability warnings:** Emits `<!-- extraction-warning: ... -->` comments (and an optional `--include-summary` header) for unreliable text, alongside JSON metadata and routing preflight (`--metadata`, `--analyze`).
-- **Opt-in caching and multiprocessing:** Supports bounded on-disk result caching (`cache_dir` or `PDFTOMD_CACHE_DIR`) and RAM-bounded parallel page processing (`--workers`).
-
-## Install
-
-Requires Python 3.12 or newer. `PDFtoMD` is distributed through GitHub Releases (not PyPI). Download the wheel from the target release and install it locally:
-
-```sh
-pip install ./pdftomd-0.3.51-py3-none-any.whl
-```
-
-To install from a local source checkout instead of a release wheel, run `pip install .` (or `pip install ".[ocr-tesseract]"`).
-
-Optional local OCR engines install as wheel extras:
-
-```sh
-# Tesseract backend (requires the tesseract binary on PATH or TESSERACT_CMD set)
-pip install "./pdftomd-0.3.51-py3-none-any.whl[ocr-tesseract]"
-
-# RapidOCR backend (installs rapidocr, onnxruntime, and opencv-python)
-pip install "./pdftomd-0.3.51-py3-none-any.whl[ocr-rapid]"
-```
-
-## Usage
-
-### CLI
-
-```sh
-# Extract Markdown to stdout
-pdftomd report.pdf
-
-# Write Markdown to a file
-pdftomd report.pdf -o report.md
-
-# Select specific pages and set worker processes
-pdftomd report.pdf --pages 1-5 --workers 2 -o report.md
-
-# Export embedded raster images and dense vector figures alongside Markdown
-pdftomd report.pdf --images-output ./images -o report.md
-
-# Enable local OCR fallback for missing or corrupted text
-pdftomd report.pdf --ocr-fallback -o report.md
-
-# Export detected tables to CSV files
-pdftomd report.pdf --tables-output ./tables
-
-# Inspect document routing verdict as JSON before extracting
-pdftomd report.pdf --analyze
-
-# List all CLI flags and options (python -m pdftomd --help works identically)
-pdftomd --help
-```
-
-### Python API
-
-```python
-from pathlib import Path
-from pdftomd import ExtractionOptions, extract_text_from_pdf
-
-markdown = extract_text_from_pdf(Path("report.pdf"))
-print(markdown)
-
-# Pass ExtractionOptions (or keyword arguments) for OCR or worker settings
-options = ExtractionOptions(ocr_fallback=True, workers=2)
-markdown_with_ocr = extract_text_from_pdf(Path("report.pdf"), options=options)
-```
-
-### Caching
-
-Result caching is opt-in and disabled by default (`None`). Enable it per call by passing `cache_dir` to `extract_text_from_pdf`, or process-wide through `PDFTOMD_CACHE_DIR`:
-
-```sh
-export PDFTOMD_CACHE_DIR=./.cache/pdftomd
-```
-
-Cache files use the `pdftomd-` prefix (bounded to 128 entries) and key on document bytes, selected pages, extraction options, and backend versions. Requests that write side-effect files (`images_output` or `output_file`), trigger OCR fallback, or encounter OCR timeouts, low-confidence/empty OCR results, unavailable OCR backends, or page extraction/table failures bypass the cache.
+- **Deterministic CPU geometry:** Reconstructs multi-column reading order, headings, lists, and tables directly from embedded PDF geometry without external APIs, GPUs, or neural layout models.
+- **Fail-loud reliability signals:** Emits inline `<!-- extraction-warning: ... -->` HTML comments and `stderr` summaries whenever Type3 fonts, unmapped glyphs, chart grids, or OCR failures make page content unreliable.
+- **Native link and math-font fidelity:** Preserves external HTTP(S) PDF annotations as Markdown links, decodes baseline-shifted superscripts/subscripts to Unicode, and handles TeX/AMS math font families.
+- **Opt-in local OCR and preflight routing:** Inspects encryption and page text quality via `--analyze` and `--metadata`, with selective whole-page OCR fallback via local Tesseract or RapidOCR.
 
 ## Benchmarks and trade-offs
 
-Quality was evaluated on the full 200-document [OpenDataLoader benchmark](https://github.com/opendataloader-project/opendataloader-bench) corpus (`opendataloader-bench` commit `7af1d8f4d0c09f51ea1a5c6ba5f66e993286d109`, evaluator digest `99c22bd79c2fe4ada21c86c57f4ddc174a8c862f59a41f7d6635d31ce7a22942`). Full-corpus rows cover the same 200 PDFs with zero missing predictions: 200 documents for NID and NID-S, 42 reference-table documents for TEDS and TEDS-S, and 107 documents for MHS and MHS-S.
-
-PDFtoMD 0.3.51 ran with `ocr_fallback=False`, `cache_dir=None`, `page_breaks=False`, and `workers=1` on PyMuPDF 2.2. Peer rows use pinned releases from a frozen peer comparison under their recorded extraction settings (including model and OCR differences where enabled), so the table compares as-run output quality instead of isolating a single mechanism. Speed and memory are measured separately and are not ranked here.
+Full 200-document [OpenDataLoader benchmark](https://github.com/opendataloader-project/opendataloader-bench) quality scores (`200` NID, `42` TEDS, `107` MHS; zero missing predictions; `0` to `1`, higher is better; column leaders in bold). Speed and memory are measured separately.
 
 | Extractor | Overall | NID | NID-S | TEDS | TEDS-S | MHS | MHS-S |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -115,28 +31,201 @@ PDFtoMD 0.3.51 ran with `ocr_fallback=False`, `cache_dir=None`, `page_breaks=Fal
 | pdf-inspector 1.25.2 | 0.870 | 0.911 | 0.901 | 0.800 | 0.842 | 0.777 | 0.859 |
 | OpenDataLoader plain 2.5.14 | 0.842 | 0.912 | 0.916 | 0.483 | 0.506 | 0.757 | 0.837 |
 
+<details>
+<summary>Benchmark pins, metric definitions, and peer settings</summary>
+
+- **Corpus and evaluator pins:** `opendataloader-bench` commit `7af1d8f4d0c09f51ea1a5c6ba5f66e993286d109`, evaluator digest `99c22bd79c2fe4ada21c86c57f4ddc174a8c862f59a41f7d6635d31ce7a22942`. Full-corpus rows cover the same 200 PDFs with zero missing predictions (`200` NID/NID-S, `42` reference-table TEDS/TEDS-S, `107` MHS/MHS-S).
+- **PDFtoMD 0.3.51 configuration:** `ocr_fallback=False`, `cache_dir=None`, `page_breaks=False`, `workers=1` on PyMuPDF 2.2. Peer rows use pinned releases from a frozen peer comparison under their recorded extraction settings (including model and OCR differences where enabled), comparing as-run output quality rather than isolating a single mechanism.
 - **Metrics (0 to 1, higher is better):** **Overall** is the per-document mean of available NID, TEDS, and MHS scores averaged across all 200 documents (not the mean of the three column means). **NID** measures normalized text sequence similarity across the full Markdown output; **NID-S** measures the same text comparison after removing tables. **TEDS** measures table structure and cell text similarity; **TEDS-S** measures table structure without cell text. **MHS** measures heading and content grouping similarity, and **MHS-S** measures that grouping structure without text; the evaluator treats all heading levels (`#`, `##`, etc.) as equivalent.
 - **Partial and separate peer runs (not ranked above):** **Marker 2.0.0** was evaluated only on a 68-document hard subset (42 TEDS, 36 MHS) and cannot be ranked against full-corpus rows. **PyMuPDF4LLM 2.1** was evaluated separately in a pairwise 200-document comparison against an earlier baseline on the same corpus and evaluator and was not rerun on 0.3.51.
-- **Peer settings:** Docling (`DocumentConverter().export_to_markdown()`, native text plus conditional OCR) and OpenDataLoader hybrid (`hybrid='docling-fast'` with Docling 2.141.0 CPU backend, 97/200 routed) ran on CPU with layout and table models. Liteparse (`ocr` off, `extract_links` false), pdf-inspector, and OpenDataLoader plain (`table_method='cluster'`) ran rule-based extraction without models.
+- **Peer settings:** Docling (`DocumentConverter().convert(...).document.export_to_markdown()`, native text plus conditional OCR) and OpenDataLoader hybrid (`hybrid='docling-fast'` with Docling 2.141.0 CPU backend, 97/200 routed) ran on CPU with layout and table models. Liteparse (`ocr` off, `extract_links` false), pdf-inspector, and OpenDataLoader plain (`table_method='cluster'`) ran rule-based extraction without models.
 
-### Where PDFtoMD works well
+</details>
 
-- **Embedded-text layout and reading order:** PDFtoMD reconstructs columns, reading flow, and sections from PyMuPDF geometry without neural layout models, leading all full-corpus peers on **NID (0.926)**, **NID-S (0.928)**, **MHS (0.850)**, **MHS-S (0.913)**, and **Overall (0.902)**.
-- **Native HTTP(S) link preservation:** External HTTP(S) annotations are kept as Markdown `[label](url)` links. Because the benchmark evaluator does not score link targets and counts added Markdown link syntax as text difference, link preservation carries a small measured NID cost relative to plain text, which is accepted for link fidelity.
+### When to use PDFtoMD
 
-### Where peers lead and known trade-offs
+| Workload | Recommended path |
+|---|---|
+| Digital reports, papers, and multi-column PDFs | Default native mode (`pdftomd report.pdf -o report.md`) |
+| Unknown or mixed digital/scanned batches | Preflight with `--analyze`, then extract with `--ocr-fallback` |
+| High-throughput text and tables without heading reflow | Fast mode (`--fast`) |
+| Heavy borderless/multi-span tables or degraded scans | Consider neural layout models such as Docling |
 
-- **Table structure on borderless or complex grids:** **Docling 2.141.0** leads on **TEDS (0.925 vs. 0.845)** and **TEDS-S (0.944 vs. 0.861)**, and **OpenDataLoader hybrid 2.5.14** leads PDFtoMD on **TEDS-S (0.911 vs. 0.861)** (while scoring `0.676` on TEDS due to cell-text and routing losses in that pinned release). Neural table-structure models outperform rule-based grid detection on borderless, multi-span, and tight-gutter layouts.
-- **Whole-page OCR vs. vision/OCR-first pipelines:** Region-level OCR and layout models retain table and section structure on scanned inputs, whereas PDFtoMD treats OCR as a whole-page text fallback.
-- **Heuristic headings vs. semantic classifiers:** Font, size, and layout heuristics trail semantic classifiers on subtle visual cues (small-caps headings, raised numeric markers, or unstyled body-font headings), and MHS scores reflect content grouping without validating heading-level hierarchy.
+- **Where PDFtoMD works well:** Leads all full-corpus peers on **Overall (0.902)**, **NID (0.926)**, **NID-S (0.928)**, **MHS (0.850)**, and **MHS-S (0.913)** using CPU geometry alone. Preserving native HTTP(S) links as `[label](url)` carries a small measured NID cost because the evaluator counts link syntax as text difference—a trade-off accepted for link fidelity.
+- **Where peers lead:** **Docling 2.141.0** leads on **TEDS (0.925 vs. 0.845)** and **TEDS-S (0.944 vs. 0.861)**, and **OpenDataLoader hybrid 2.5.14** leads on **TEDS-S (0.911 vs. 0.861)**; neural table-structure models outperform rule-based grids on borderless, multi-span, and tight-gutter layouts. Region-level OCR and semantic heading models also outperform whole-page OCR fallback and font-tier heuristics on scanned pages and unstyled headings.
 
 A separate benchmark reproduction repository with pinned dependencies and evaluation scripts (without redistributing third-party corpus PDFs) is planned after the first release.
+
+## Architecture
+
+Each page runs through a region-first pipeline so tables, figures, equations, and prose claim words exclusively before Markdown assembly:
+
+```mermaid
+flowchart LR
+    A["Preflight and Page Selection"] --> B["Single-Pass Page Geometry"]
+    B --> C["Region Typing"]
+    C --> D["Exclusive Word Ownership"]
+    D --> E["Region Interpretation"]
+    E --> F["Reading-Order Flow and Emission"]
+    F -. "Opt-in --ocr-fallback" .-> G["Local OCR Merge"]
+```
+
+| Element | Mechanism |
+|---|---|
+| **Headings** | Document-wide font-tier clustering with bold/TeX-bold detection, numbered-sequence and sidebar promotion, and heading vetoes for captions, lists, TOC entries, and prose fragments. |
+| **Multi-column reading order** | Recursive layout cuts (`GUTTER_EM` gutters), column splitting with untouched-order preservation, and unified reading-order flow across regions. |
+| **Tables** | Detects stroked frames, painted fill/shading rules, booktabs rule bands, and aligned borderless runs; one page analysis feeds both inline GFM tables and CSV/bbox exports. |
+| **Math and scripts** | Identifies TeX/AMS/Symbol math fonts (`cmmi`, `cmsy`, `cmex`, `msam`, `msbm`, `texcm`, `math`, `symbol`, `standardsyml`), remaps malformed `TeXCMMathsSymbols` operators, and converts baseline-shifted or flagged runs to Unicode superscripts/subscripts. |
+| **Native links** | Maps external HTTP(S) PDF link annotations onto decoded word spans as Markdown `[label](url)` links. |
+| **Figures and vector art** | Filters raster icons smaller than 30 units, bounds vector-path inspection so complex drawings do not stall text extraction, and exports clustered dense vector figures as cropped PNGs when `--images-output` is set. |
+
+## What the output looks like
+
+With `--include-summary`, line 1 records a machine-readable verdict alongside 1-indexed page markers, inline GFM tables, preserved links, Unicode scripts, and fail-loud page warnings:
+
+```markdown
+<!-- extraction-summary: pages_with_warnings=[2] warning_counts={unmapped_glyphs:1} -->
+
+<!-- Page 1 -->
+
+## Quarterly Summary
+
+Revenue rose 12 percent under the [Q4 filing](<https://example.com/q4>) with variance σ² ≤ 0.04 across sites
+
+| Region | Units | Margin |
+| --- | --- | --- |
+| North | 1,420 | 31.4% |
+| South | 1,185 | 28.9% |
+
+---
+
+<!-- Page 2 -->
+
+<!-- extraction-warning: page contains 1 block(s) with unmapped glyphs (font lacks ToUnicode mapping; renderer shows �); equations/tables on this page may be corrupt — visually verify against the rendered page image -->
+
+Appendix notes with partial glyph decoding.
+```
+
+<details>
+<summary>In-band warning keys</summary>
+
+`warning_counts` counts pages carrying each key (never body-prose lookalikes, which are backslash-escaped on assembly):
+
+- `type3` — Page uses a Type3 font lacking a usable `/ToUnicode` map.
+- `unmapped_glyphs` — One or more text blocks contain unresolved glyph replacement characters (`\ufffd`).
+- `chart_grid_table` — Table was reconstructed over chart-like vector marks; cell associations may be unreliable.
+- `low_confidence` — Local OCR returned low recognition confidence.
+- `empty_ocr` — Local OCR produced no readable text on an image-only or unreadable page.
+- `ocr_timeout` — OCR timed out or failed on the page; embedded text was retained.
+- `ocr_page_render_failed` — OCR could not load or render the page.
+- `ocr_backend_unavailable` — Requested OCR backend is missing; embedded text was retained.
+- `embedded_extraction_failed` — Embedded page text extraction failed; page content is incomplete.
+- `table_detection_failed` — Table detection failed on the page; prose-only fallback was kept.
+
+</details>
+
+## Install
+
+Requires Python 3.12 or newer. `PDFtoMD` is distributed through [GitHub Releases](https://github.com/MattBetancourt/PDFtoMD/releases) (not PyPI). Download the wheel from the target release and install it locally:
+
+```sh
+pip install ./pdftomd-0.3.51-py3-none-any.whl
+
+# Optional local OCR backends
+pip install "./pdftomd-0.3.51-py3-none-any.whl[ocr-tesseract]"
+pip install "./pdftomd-0.3.51-py3-none-any.whl[ocr-rapid]"
+```
+
+<details>
+<summary>Source checkout and OCR system prerequisites</summary>
+
+- **Source checkout:** Run `pip install .` (or `pip install ".[ocr-tesseract]"` / `pip install ".[ocr-rapid]"`).
+- **Tesseract (`[ocr-tesseract]`):** Requires the `tesseract` binary on `PATH` or the `TESSERACT_CMD` environment variable pointing to the executable.
+- **RapidOCR (`[ocr-rapid]`):** Installs `rapidocr`, `onnxruntime`, and `opencv-python` for detection-first PP-OCRv6; useful on photo pages or sparse captions, weaker on dense equations.
+
+</details>
+
+## Usage
+
+### CLI
+
+```sh
+# Extract Markdown to stdout or a file
+pdftomd report.pdf
+pdftomd report.pdf -o report.md
+
+# Select pages, tune workers, and enable selective OCR fallback
+pdftomd report.pdf --pages 1-5 --workers 2 --ocr-fallback -o report.md
+
+# Export images, contact sheet, and CSV tables in one run
+pdftomd report.pdf --images-output ./images --contact-sheet sheet.png --tables-output ./tables -o report.md
+```
+
+| Flag | Effect |
+|---|---|
+| `-o`, `--output PATH` | Write UTF-8 LF Markdown to `PATH` (default: `stdout`). |
+| `--pages SPEC` | 1-indexed page selection, e.g. `1-3,7` (default: all pages). |
+| `--workers N` | Worker processes (default: auto `min(cpu_count, pages, 8)` capped by RAM at ~500 MiB/worker). |
+| `--fast` | Skip heading-tier clustering and paragraph reflow while keeping reading order, tables, and warnings. |
+| `--plain` | Omit `<!-- Page N -->` comments and `---` page separators. |
+| `--ocr-fallback` / `--force-ocr` | Opt-in OCR on unreliable/wordless pages, or force whole-page OCR (mutually exclusive). |
+| `--ocr-engine {tesseract,rapid}` | Select local OCR backend (default: `tesseract`; `--ocr-dpi` defaults to `300`). |
+| `--no-heuristics` | Disable heuristic corruption/wordless OCR routing while keeping deterministic font warnings. |
+| `--images-output DIR` | Export embedded rasters (`>=30` units) and dense vector PNGs; pair with `--contact-sheet PATH`. |
+| `--render-pages DIR` | Render selected pages as full-page PNGs (`--dpi` defaults to `150`) and exit. |
+| `--tables-output DIR` | Export detected tables as collision-safe CSV files (combine with `-o` to also write Markdown). |
+| `--include-summary` | Prepend `<!-- extraction-summary: ... -->` as line 1 of the Markdown output. |
+| `--analyze` / `--metadata` / `--list-images` | Print JSON routing verdict, full metadata/font-risk assessment, or embedded image inventory and exit. |
+
+Run `pdftomd --help` (or `python -m pdftomd --help`) for the full option list.
+
+### Preflight and selective OCR
+
+Run `--analyze` on unknown batches to inspect `verdict` (`text_based`, `needs_ocr`, or `mixed`), `pages_needing_ocr`, `confidence`, and `reasons` before paying OCR cost. Use `--metadata` to check `is_encrypted` and `needs_password` alongside font-risk details:
+
+```sh
+pdftomd batch_doc.pdf --analyze
+pdftomd batch_doc.pdf --metadata
+```
+
+### Python API
+
+```python
+from pathlib import Path
+from pdftomd import ExtractionOptions, extract_text_from_pdf
+
+markdown = extract_text_from_pdf(Path("report.pdf"))
+options = ExtractionOptions(ocr_fallback=True, workers=2, include_summary=True)
+markdown_with_ocr = extract_text_from_pdf(Path("report.pdf"), options=options)
+```
+
+Preflight inspection and structured table extraction share the same page analysis and bounding boxes:
+
+```python
+from pathlib import Path
+from pdftomd import extract_tables_with_bboxes, get_pdf_metadata
+
+meta = get_pdf_metadata(Path("report.pdf"))
+if not meta["needs_password"]:
+    routing = meta["extraction_assessment"]["routing"]
+    tables = extract_tables_with_bboxes(Path("report.pdf"), pages="1-3")
+```
+
+### Caching
+
+Result caching is opt-in and disabled by default when `PDFTOMD_CACHE_DIR` is unset (pass `cache_dir=None` to force-disable it). Enable it per call via `cache_dir` or process-wide via `PDFTOMD_CACHE_DIR`:
+
+```sh
+export PDFTOMD_CACHE_DIR=./.cache/pdftomd
+```
+
+Cache entries use the `pdftomd-` prefix, are bounded to 128 entries, and key on document bytes, selected pages, extraction options, and backend versions. Requests that write side-effect files (`images_output` or `output_file`), trigger OCR fallback, or encounter OCR timeouts, page render failures, low-confidence/empty OCR results, unavailable OCR backends, or page/table extraction failures bypass the cache.
 
 ## Limitations
 
 - **Scanned PDFs and OCR structure:** Scanned or image-only pages require `--ocr-fallback` or `--force-ocr`. OCR operates on whole pages and loses native table and body structure on those pages.
-- **Table detection gaps:** Table extraction is strongest on ruled and shaded grids. Borderless tables, tight sub-gutter spacing, filled callouts or parallel prose misread as grids, and contents or index pages remain known gaps. Verify extracted tables against rendered pages (`--render-pages`) when cell accuracy matters.
-- **Charts and dense vector drawings:** Charts are not reconstructed into structured data or tables. Dense vector figures are exported as rendered PNGs only when `--images-output` is specified.
+- **Table detection gaps:** Table extraction is strongest on ruled and shaded grids. Borderless tables, tight sub-gutter spacing, filled callouts or parallel prose misread as grids, and contents or index pages remain known gaps; visually verify critical tables with `--render-pages`.
+- **Charts and dense vector drawings:** Charts are not reconstructed into structured data (grids over chart marks emit `chart_grid_table`). Dense vector figures export as rendered PNGs only when `--images-output` is set.
 - **Non-HTTP(S) links:** Native HTTP(S) link annotations become Markdown links; internal PDF navigation links and other schemes keep readable labels without link targets.
 - **Encrypted PDFs:** Password-protected PDFs must be decrypted before extraction (`--metadata` reports `is_encrypted` and `needs_password`).
 - **Heuristic headings and reading order:** Headings and reading order remain heuristic.
