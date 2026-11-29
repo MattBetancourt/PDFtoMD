@@ -2,10 +2,10 @@
 
 Local-first Python library and CLI for converting PDFs into layout-aware Markdown.
 
-[![Release](https://img.shields.io/badge/release-0.3.51--rc-334155?style=flat-square)](https://github.com/MattBetancourt/PDFtoMD/releases)
+[![GitHub Release](https://img.shields.io/github/v/release/MattBetancourt/PDFtoMD?style=flat-square&color=334155)](https://github.com/MattBetancourt/PDFtoMD/releases)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-1e293b?style=flat-square&logo=python&logoColor=cbd5e1)](https://www.python.org/downloads/)
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-475569?style=flat-square)](LICENSE)
-[![Packaging CI](https://img.shields.io/badge/packaging%20ci-passing-334155?style=flat-square)](https://github.com/MattBetancourt/PDFtoMD/actions/workflows/ci.yml)
+[![Packaging CI](https://img.shields.io/github/actions/workflow/status/MattBetancourt/PDFtoMD/ci.yml?style=flat-square&label=packaging%20ci)](https://github.com/MattBetancourt/PDFtoMD/actions/workflows/ci.yml)
 
 [Overview](#overview) · [Capabilities](#capabilities) · [Install](#install) · [Usage](#usage) · [Benchmarks](#benchmarks-and-trade-offs) · [Limitations](#limitations) · [License](#license)
 
