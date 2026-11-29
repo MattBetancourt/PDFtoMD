@@ -18,13 +18,13 @@ jobs:
         shell: bash
         run: |
           uv build --sdist --out-dir dist .
-          uv build --wheel --out-dir wheelhouse dist/pdftomd-0.3.31.tar.gz
+          uv build --wheel --out-dir wheelhouse dist/pdftomd-0.3.51.tar.gz
       - name: Install wheel with only base dependencies
         shell: bash
         run: |
           uv venv --python 3.12 "$RUNNER_TEMP/pdftomd-smoke"
           if [ "$RUNNER_OS" = Windows ]; then runtime="$RUNNER_TEMP/pdftomd-smoke/Scripts/python.exe"; else runtime="$RUNNER_TEMP/pdftomd-smoke/bin/python"; fi
-          uv pip install --python "$runtime" wheelhouse/pdftomd-0.3.31-py3-none-any.whl
+          uv pip install --python "$runtime" wheelhouse/pdftomd-0.3.51-py3-none-any.whl
           cp scripts/smoke_installed.py "$RUNNER_TEMP/pdftomd-smoke-check.py"
           cd "$RUNNER_TEMP"
           uv run --no-project --python "$runtime" python pdftomd-smoke-check.py

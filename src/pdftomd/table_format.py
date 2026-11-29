@@ -8,6 +8,7 @@ import logging
 import re
 from typing import TYPE_CHECKING, Any
 
+from pdftomd.artefacts import make_output_directory, publish_output
 from pdftomd.links import normalize_cell, render_inline
 from pdftomd.stderr_warnings import emit_warning
 
@@ -219,7 +220,7 @@ def write_extracted_tables(
     pdf_path: Path | None = None,
 ) -> list[Path]:
     """Write non-empty extracted tables to collision-safe UTF-8 CSV files."""
-    output_dir.mkdir(parents=True, exist_ok=True)
+    make_output_directory(output_dir)
     paths: list[Path] = []
     for page_number, table_number, table in tables:
         filename = _table_filename(pdf_path, page_number, table_number)
@@ -236,8 +237,9 @@ def write_extracted_tables(
             )
             emit_warning(logger, msg)
 
-        with output_path.open("w", encoding="utf-8", newline="") as output_file:
-            csv.writer(output_file).writerows(table)
+        with publish_output(output_path) as temporary:
+            with temporary.open("w", encoding="utf-8", newline="") as output_file:
+                csv.writer(output_file).writerows(table)
         paths.append(output_path)
     return paths
 

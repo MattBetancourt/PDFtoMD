@@ -1,3 +1,13 @@
+# MODIFIED / ADAPTED SOURCE NOTICE
+# Selected mechanisms translated and modified from liteparse 2.16.0
+# (Apache-2.0), commit 9f17a9d979a82eaeae5ab9e8f23fb160ed5d1b8e.
+# Upstream source under crates/liteparse/src/:
+# bidi.rs and projection.rs
+# Changes: Rust-to-Python translation; adaptation to PDFtoMD's local
+# PyMuPDF geometry, region and text models, with local guards.
+# This public port also renames the Python package to pdftomd.
+# See THIRD_PARTY_NOTICES.md for provenance and the complete license.
+
 """Immutable owned visual lines inside the staged cutter's leaf boundaries.
 
 Original glyphs supply typography; source runs supply the peer's y bands. This
@@ -91,6 +101,7 @@ class SpanContribution:
     bold: bool
     italic: bool
     monospace: bool
+    axis_size: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +125,7 @@ class VisualLine:
     rtl_votes: DirectionVote
     contributions: tuple[SpanContribution, ...]
     size_is_estimated: bool = False
+    axis_size: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -361,6 +373,7 @@ def _contributions(
                     is_bold_font(span.font, span.flags),
                     is_italic_font(span.font, span.flags),
                     mono,
+                    span.axis_size,
                 )
             )
     return tuple(out)
@@ -479,14 +492,24 @@ def _line(
     analysis = index.analysis
     contributions = _contributions(index, pieces)
     sizes: dict[int, tuple[float, int]] = {}
+    axis_sizes: dict[int, tuple[float, int]] = {}
     fonts: dict[str, int] = {}
     for part in contributions:
         if math.isfinite(part.size) and part.size > 0:
             key = math.floor(part.size * 100.0 + 0.5)
             value, count = sizes.get(key, (part.size, 0))
             sizes[key] = (value, count + part.count)
+            axis = part.axis_size if math.isfinite(part.axis_size) else part.size
+            axis_key = math.floor(axis * 100.0 + 0.5)
+            axis_value, axis_count = axis_sizes.get(axis_key, (axis, 0))
+            axis_sizes[axis_key] = (axis_value, axis_count + part.count)
         fonts[part.font] = fonts.get(part.font, 0) + part.count
     size = sizes[max(sizes, key=lambda k: (sizes[k][1], k))][0] if sizes else 0.0
+    axis_size = (
+        axis_sizes[max(axis_sizes, key=lambda k: (axis_sizes[k][1], k))][0]
+        if axis_sizes
+        else 0.0
+    )
     estimated = size <= 1.5
     if estimated:
         heights: dict[int, tuple[float, int]] = {}
@@ -504,6 +527,7 @@ def _line(
                 ),
             )
         size = heights[max(heights, key=lambda k: (heights[k][1], k))][0]
+        axis_size = size
     styles = {(part.bold, part.italic, part.monospace) for part in contributions}
     style = next(iter(styles)) if len(styles) == 1 else None
     return VisualLine(
@@ -526,6 +550,7 @@ def _line(
         vote,
         contributions,
         estimated,
+        axis_size,
     )
 
 

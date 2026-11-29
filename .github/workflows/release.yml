@@ -1,0 +1,131 @@
+name: Release draft
+# Runs only for pushed version tags. It verifies the tag, builds the source
+# archive and the wheel from that archive, smoke-tests the installed wheel on
+# Ubuntu and Windows, then attaches the tested files and SHA256SUMS to a DRAFT
+# GitHub Release. It never publishes a release and never uploads to PyPI.
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  build:
+    name: Verify tag and build distributions
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884
+        with:
+          version: '0.13.1'
+          python-version: '3.12'
+          enable-cache: false
+      - name: Require a stable version tag on main that matches the package version
+        shell: bash
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          git merge-base --is-ancestor HEAD origin/main
+          test "$(git rev-parse "$GITHUB_REF_NAME^{commit}")" = "$(git rev-parse HEAD)"
+          version=$(uv run --no-project --python 3.12 python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          package=$(uv run --no-project --python 3.12 python -c "import ast, pathlib; tree = ast.parse(pathlib.Path('src/pdftomd/__init__.py').read_text(encoding='utf-8')); print(next(n.value.value for n in tree.body if isinstance(n, ast.Assign) and any(getattr(t, 'id', '') == '__version__' for t in n.targets)))")
+          test "$version" = "$package"
+          test "$GITHUB_REF_NAME" = "v$version"
+      - name: Build sdist and wheel from sdist
+        shell: bash
+        run: |
+          uv build --sdist --out-dir dist .
+          uv build --wheel --out-dir dist dist/pdftomd-*.tar.gz
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  installed-wheel:
+    name: Installed wheel smoke (${{ matrix.os }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884
+        with:
+          version: '0.13.1'
+          python-version: '3.12'
+          enable-cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+      - name: Install the built wheel with only base dependencies and smoke it
+        shell: bash
+        run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/pdftomd-smoke"
+          if [ "$RUNNER_OS" = Windows ]; then runtime="$RUNNER_TEMP/pdftomd-smoke/Scripts/python.exe"; else runtime="$RUNNER_TEMP/pdftomd-smoke/bin/python"; fi
+          uv pip install --python "$runtime" dist/pdftomd-*-py3-none-any.whl
+          cp scripts/smoke_installed.py "$RUNNER_TEMP/pdftomd-smoke-check.py"
+          cd "$RUNNER_TEMP"
+          uv run --no-project --python "$runtime" python pdftomd-smoke-check.py
+
+  draft-release:
+    name: Attach tested distributions to a draft GitHub Release
+    needs: [build, installed-wheel]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+      - name: Write SHA256SUMS
+        shell: bash
+        run: |
+          cd dist
+          sha256sum -- *.whl *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create or refresh the draft (never publish)
+        shell: bash
+        run: |
+          # Listing must succeed: authentication/API failures are not missing releases.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | [.tag_name, .draft] | @tsv' > "$RUNNER_TEMP/releases.tsv"
+          release_state=$(awk -F '\t' -v tag="$RELEASE_TAG" '$1 == tag { print $2 }' "$RUNNER_TEMP/releases.tsv")
+          case "$release_state" in
+            false)
+              echo "Release $RELEASE_TAG is already published; leaving it unchanged."
+              ;;
+            true)
+              gh release upload "$RELEASE_TAG" dist/*.whl dist/*.tar.gz dist/SHA256SUMS --clobber
+              ;;
+            '')
+              gh release create "$RELEASE_TAG" dist/*.whl dist/*.tar.gz dist/SHA256SUMS \
+                --verify-tag --draft --title "$RELEASE_TAG" --generate-notes \
+                --notes "Commit: $GITHUB_SHA. Validation: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. Draft only; review before publishing."
+              ;;
+            *)
+              echo "Unexpected release state: $release_state" >&2
+              exit 1
+              ;;
+          esac

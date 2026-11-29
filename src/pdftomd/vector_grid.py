@@ -10,7 +10,14 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from typing import TYPE_CHECKING, Final
 
-from pdftomd.page_model import Mark, Rule
+from pdftomd.page_model import (
+    SEGMENT_KIND_CURVE,
+    SEGMENT_KIND_LINE,
+    SEGMENT_KIND_RECT,
+    Mark,
+    PackedSegments,
+    Rule,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -19,6 +26,7 @@ if TYPE_CHECKING:
     from pdftomd.page_model import (
         ChartSignal,
         DrawnPath,
+        PageGeometry,
         PathSegment,
         RuleOrientation,
     )
@@ -104,14 +112,48 @@ def _thin_outline(path: DrawnPath) -> bool:
     each horizontal line has another within that distance, and so does each
     vertical line. At least one of each orientation is required.
     """
-    boxes = [s.bbox for s in path.segments if s.kind == "line"]
-    horizontal = sorted(b[1] for b in boxes if b[3] - b[1] < _MIN_DIAGONAL_SIDE_PT)
-    vertical = sorted(b[0] for b in boxes if b[2] - b[0] < _MIN_DIAGONAL_SIDE_PT)
+    segments = path.segments
+    if isinstance(segments, PackedSegments):
+        kinds, coords = segments.raw_buffers()
+        h_vals: list[float] = []
+        v_vals: list[float] = []
+        offset = 0
+        for code in kinds:
+            if code == SEGMENT_KIND_LINE:
+                x0 = coords[offset]
+                y0 = coords[offset + 1]
+                x1 = coords[offset + 2]
+                y1 = coords[offset + 3]
+                if y1 - y0 < _MIN_DIAGONAL_SIDE_PT:
+                    h_vals.append(y0)
+                if x1 - x0 < _MIN_DIAGONAL_SIDE_PT:
+                    v_vals.append(x0)
+            offset += 4
+        horizontal = sorted(h_vals)
+        vertical = sorted(v_vals)
+    else:
+        boxes = [s.bbox for s in segments if s.kind == "line"]
+        horizontal = sorted(b[1] for b in boxes if b[3] - b[1] < _MIN_DIAGONAL_SIDE_PT)
+        vertical = sorted(b[0] for b in boxes if b[2] - b[0] < _MIN_DIAGONAL_SIDE_PT)
 
     def paired(values: list[float]) -> bool:
-        return bool(values) and all(
-            any(0 < abs(value - other) < _MIN_BAR_SIDE_PT for other in values)
-            for value in values
+        # ``values`` arrives sorted, so a value's nearest distinct neighbour
+        # is the closest different value beside its run of equals: one pass
+        # over the run boundaries decides what the all-pairs scan decided.
+        if not values:
+            return False
+        distinct: list[float] = []
+        for value in values:
+            if not distinct or value != distinct[-1]:
+                distinct.append(value)
+        neighbours = [
+            distinct[index + 1] - distinct[index] < _MIN_BAR_SIDE_PT
+            for index in range(len(distinct) - 1)
+        ]
+        return all(
+            (index > 0 and neighbours[index - 1])
+            or (index < len(neighbours) and neighbours[index])
+            for index in range(len(distinct))
         )
 
     return paired(horizontal) and paired(vertical)
@@ -128,7 +170,35 @@ def _painted_line_rules(path: DrawnPath) -> list[Rule] | None:
     gives no visible rule. When rules are returned they replace the path's
     line segments; its other segments keep the ordinary handling.
     """
-    if not any(segment.kind == "line" for segment in path.segments):
+    segments = path.segments
+    if isinstance(segments, PackedSegments):
+        kinds, coords = segments.raw_buffers()
+        if SEGMENT_KIND_LINE not in kinds:
+            return None
+        x0, y0, x1, y1 = path.bbox
+        width, height = x1 - x0, y1 - y0
+        if min(width, height) < _MIN_BAR_SIDE_PT:
+            return [Rule(path.bbox, "h" if width >= height else "v", True)]
+        if not _thin_outline(path):
+            return None
+        rules: list[Rule] = []
+        offset = 0
+        for code in kinds:
+            if code == SEGMENT_KIND_LINE:
+                sx0 = coords[offset]
+                sy0 = coords[offset + 1]
+                sx1 = coords[offset + 2]
+                sy1 = coords[offset + 3]
+                sw = sx1 - sx0
+                sh = sy1 - sy0
+                min_wh = sh if sh < sw else sw
+                if min_wh < _MIN_DIAGONAL_SIDE_PT:
+                    rules.append(
+                        Rule((sx0, sy0, sx1, sy1), "h" if sw >= sh else "v", True)
+                    )
+            offset += 4
+        return rules
+    if not any(segment.kind == "line" for segment in segments):
         return None
     x0, y0, x1, y1 = path.bbox
     width, height = x1 - x0, y1 - y0
@@ -136,8 +206,8 @@ def _painted_line_rules(path: DrawnPath) -> list[Rule] | None:
         return [Rule(path.bbox, "h" if width >= height else "v", True)]
     if not _thin_outline(path):
         return None
-    rules: list[Rule] = []
-    for segment in path.segments:
+    rules = []
+    for segment in segments:
         sx0, sy0, sx1, sy1 = segment.bbox
         sw, sh = sx1 - sx0, sy1 - sy0
         if segment.kind == "line" and min(sw, sh) < _MIN_DIAGONAL_SIDE_PT:
@@ -236,13 +306,59 @@ def bar_series(bars: Sequence[BBox]) -> tuple[tuple[int, ...], ...]:
 
 def drawn_marks(paths: Sequence[DrawnPath]) -> tuple[Mark, ...]:
     """Return the chart-relevant marks of every visible path on the page."""
-    return tuple(
-        mark
-        for path in paths
-        if _fill_visible(path) or _stroke_visible(path)
-        for segment in path.segments
-        if (mark := _segment_mark(path, segment)) is not None
-    )
+    marks: list[Mark] = []
+    append_mark = marks.append
+    mark_cls = Mark
+    packed_cls = PackedSegments
+    line_code = SEGMENT_KIND_LINE
+    curve_code = SEGMENT_KIND_CURVE
+    rect_code = SEGMENT_KIND_RECT
+    min_diag = _MIN_DIAGONAL_SIDE_PT
+    min_seg = _MIN_CHART_SEGMENT_PT
+    min_curve = _MIN_CHART_CURVE_PT
+    min_bar = _MIN_BAR_SIDE_PT
+    for path in paths:
+        fill_vis = _fill_visible(path)
+        if not (fill_vis or _stroke_visible(path)):
+            continue
+        segments = path.segments
+        if isinstance(segments, packed_cls):
+            kinds, coords = segments.raw_buffers()
+            white: bool | None = None
+            offset = 0
+            for code in kinds:
+                x0 = coords[offset]
+                y0 = coords[offset + 1]
+                x1 = coords[offset + 2]
+                y1 = coords[offset + 3]
+                offset += 4
+                width = x1 - x0
+                height = y1 - y0
+                if code == line_code:
+                    if (
+                        width >= min_diag
+                        and height >= min_diag
+                        and (width**2 + height**2) ** 0.5 >= min_seg
+                    ):
+                        append_mark(mark_cls((x0, y0, x1, y1), "stroke"))
+                elif code == curve_code:
+                    max_wh = height if height > width else width
+                    if max_wh >= min_curve:
+                        append_mark(mark_cls((x0, y0, x1, y1), "curve"))
+                elif code == rect_code and fill_vis:
+                    min_wh = height if height < width else width
+                    if min_wh >= min_bar:
+                        if white is None:
+                            white = _white_fill(path)
+                        append_mark(
+                            mark_cls((x0, y0, x1, y1), "fill" if white else "bar")
+                        )
+        else:
+            for segment in segments:
+                mark = _segment_mark(path, segment)
+                if mark is not None:
+                    append_mark(mark)
+    return tuple(marks)
 
 
 def drawn_rules(paths: Sequence[DrawnPath]) -> tuple[Rule, ...]:
@@ -261,41 +377,130 @@ def drawn_rules(paths: Sequence[DrawnPath]) -> tuple[Rule, ...]:
     none.
     """
     rules: list[Rule] = []
+    append_rule = rules.append
+    extend_rules = rules.extend
+    rule_cls = Rule
+    packed_cls = PackedSegments
+    line_code = SEGMENT_KIND_LINE
+    rect_code = SEGMENT_KIND_RECT
+    min_diag = _MIN_DIAGONAL_SIDE_PT
+    min_bar = _MIN_BAR_SIDE_PT
     for path in paths:
         stroked = _stroke_visible(path)
         filled = _fill_visible(path)
         painted = _painted_line_rules(path) if _painted_fill_only(path) else None
         if painted is not None:
-            rules.extend(painted)
-        for segment in path.segments:
-            x0, y0, x1, y1 = segment.bbox
-            width, height = x1 - x0, y1 - y0
-            orientation: RuleOrientation = "h" if width >= height else "v"
-            if segment.kind == "line":
-                if painted is not None:
-                    continue
-                if min(width, height) < _MIN_DIAGONAL_SIDE_PT:
-                    rules.append(Rule(segment.bbox, orientation, stroked))
-            elif segment.kind == "rect":
-                if min(width, height) < _MIN_BAR_SIDE_PT:
-                    rules.append(Rule(segment.bbox, orientation, filled or stroked))
-                    continue
-                visible = stroked or (filled and not _white_fill(path))
-                shading = visible and not stroked
-                rules.extend(
-                    (
-                        Rule((x0, y0, x1, y0), "h", visible, shading),
-                        Rule((x0, y1, x1, y1), "h", visible, shading),
-                        Rule((x0, y0, x0, y1), "v", visible, shading),
-                        Rule((x1, y0, x1, y1), "v", visible, shading),
+            extend_rules(painted)
+        segments = path.segments
+        if isinstance(segments, packed_cls):
+            kinds, coords = segments.raw_buffers()
+            rect_visible: bool | None = None
+            rect_shading = False
+            offset = 0
+            for code in kinds:
+                if code == line_code:
+                    if painted is None:
+                        x0 = coords[offset]
+                        y0 = coords[offset + 1]
+                        x1 = coords[offset + 2]
+                        y1 = coords[offset + 3]
+                        width = x1 - x0
+                        height = y1 - y0
+                        min_wh = height if height < width else width
+                        if min_wh < min_diag:
+                            append_rule(
+                                rule_cls(
+                                    (x0, y0, x1, y1),
+                                    "h" if width >= height else "v",
+                                    stroked,
+                                )
+                            )
+                elif code == rect_code:
+                    x0 = coords[offset]
+                    y0 = coords[offset + 1]
+                    x1 = coords[offset + 2]
+                    y1 = coords[offset + 3]
+                    width = x1 - x0
+                    height = y1 - y0
+                    min_wh = height if height < width else width
+                    if min_wh < min_bar:
+                        append_rule(
+                            rule_cls(
+                                (x0, y0, x1, y1),
+                                "h" if width >= height else "v",
+                                filled or stroked,
+                            )
+                        )
+                    else:
+                        if rect_visible is None:
+                            rect_visible = stroked or (filled and not _white_fill(path))
+                            rect_shading = rect_visible and not stroked
+                        extend_rules(
+                            (
+                                rule_cls(
+                                    (x0, y0, x1, y0), "h", rect_visible, rect_shading
+                                ),
+                                rule_cls(
+                                    (x0, y1, x1, y1), "h", rect_visible, rect_shading
+                                ),
+                                rule_cls(
+                                    (x0, y0, x0, y1), "v", rect_visible, rect_shading
+                                ),
+                                rule_cls(
+                                    (x1, y0, x1, y1), "v", rect_visible, rect_shading
+                                ),
+                            )
+                        )
+                offset += 4
+        else:
+            for segment in segments:
+                x0, y0, x1, y1 = segment.bbox
+                width, height = x1 - x0, y1 - y0
+                orientation: RuleOrientation = "h" if width >= height else "v"
+                if segment.kind == "line":
+                    if painted is not None:
+                        continue
+                    if min(width, height) < min_diag:
+                        append_rule(rule_cls(segment.bbox, orientation, stroked))
+                elif segment.kind == "rect":
+                    if min(width, height) < min_bar:
+                        append_rule(
+                            rule_cls(segment.bbox, orientation, filled or stroked)
+                        )
+                        continue
+                    visible = stroked or (filled and not _white_fill(path))
+                    shading = visible and not stroked
+                    extend_rules(
+                        (
+                            rule_cls((x0, y0, x1, y0), "h", visible, shading),
+                            rule_cls((x0, y1, x1, y1), "h", visible, shading),
+                            rule_cls((x0, y0, x0, y1), "v", visible, shading),
+                            rule_cls((x1, y0, x1, y1), "v", visible, shading),
+                        )
                     )
-                )
     return tuple(
         rule
         for rule in rules
         if max(rule.bbox[2] - rule.bbox[0], rule.bbox[3] - rule.bbox[1])
         >= _MIN_RULE_LENGTH_PT
     )
+
+
+def page_drawn_rules(geometry: PageGeometry) -> tuple[Rule, ...]:
+    """Return the page's drawn rules, computed once per geometry.
+
+    ``drawn_rules`` reads the geometry's ``paths`` alone, and one page's
+    analysis — regions, header frames, every table hypothesis, open-edge
+    headers — shares one ``PageGeometry``, so the result is memoized on it
+    (``drawn_rules_cache``). The cache lives on the per-page object and
+    dies with it: it cannot cross a page or a document, and
+    ``dataclasses.replace`` resets it through ``__post_init__``.
+    """
+    rules = geometry.drawn_rules_cache
+    if rules is None:
+        rules = drawn_rules(geometry.paths)
+        object.__setattr__(geometry, "drawn_rules_cache", rules)
+    return rules
 
 
 def chart_signals(paths: Sequence[DrawnPath], bbox: BBox) -> frozenset[ChartSignal]:
@@ -327,23 +532,73 @@ def chart_signals(paths: Sequence[DrawnPath], bbox: BBox) -> frozenset[ChartSign
     """
     visible = invisible = strokes = 0
     bars: list[BBox] = []
+    bx0, by0, bx1, by1 = bbox
+    packed_cls = PackedSegments
+    line_code = SEGMENT_KIND_LINE
+    curve_code = SEGMENT_KIND_CURVE
+    rect_code = SEGMENT_KIND_RECT
+    min_diag = _MIN_DIAGONAL_SIDE_PT
+    min_seg = _MIN_CHART_SEGMENT_PT
+    min_curve = _MIN_CHART_CURVE_PT
+    min_bar = _MIN_BAR_SIDE_PT
+    bar_tol = _BAR_TOLERANCE_PT
     for path in paths:
         if not _touches(path.bbox, bbox):
             continue
-        if not (_fill_visible(path) or _stroke_visible(path)):
+        fill_vis = _fill_visible(path)
+        if not (fill_vis or _stroke_visible(path)):
             invisible += 1
             continue
         visible += 1
-        for segment in path.segments:
-            if not _touches(segment.bbox, bbox):
-                continue
-            mark = _segment_mark(path, segment)
-            if mark is None:
-                continue
-            if mark.kind in ("stroke", "curve"):
-                strokes += 1
-            elif mark.kind == "bar" and not _covers(mark.bbox, bbox):
-                bars.append(mark.bbox)
+        segments = path.segments
+        if isinstance(segments, packed_cls):
+            kinds, coords = segments.raw_buffers()
+            white: bool | None = None
+            offset = 0
+            for code in kinds:
+                x0 = coords[offset]
+                y0 = coords[offset + 1]
+                x1 = coords[offset + 2]
+                y1 = coords[offset + 3]
+                offset += 4
+                if x1 < bx0 or x0 > bx1 or y1 < by0 or y0 > by1:
+                    continue
+                width = x1 - x0
+                height = y1 - y0
+                if code == line_code:
+                    if (
+                        width >= min_diag
+                        and height >= min_diag
+                        and (width**2 + height**2) ** 0.5 >= min_seg
+                    ):
+                        strokes += 1
+                elif code == curve_code:
+                    max_wh = height if height > width else width
+                    if max_wh >= min_curve:
+                        strokes += 1
+                elif code == rect_code and fill_vis:
+                    min_wh = height if height < width else width
+                    if min_wh >= min_bar:
+                        if white is None:
+                            white = _white_fill(path)
+                        if not white and not (
+                            x0 <= bx0 + bar_tol
+                            and y0 <= by0 + bar_tol
+                            and x1 >= bx1 - bar_tol
+                            and y1 >= by1 - bar_tol
+                        ):
+                            bars.append((x0, y0, x1, y1))
+        else:
+            for segment in segments:
+                if not _touches(segment.bbox, bbox):
+                    continue
+                mark = _segment_mark(path, segment)
+                if mark is None:
+                    continue
+                if mark.kind in ("stroke", "curve"):
+                    strokes += 1
+                elif mark.kind == "bar" and not _covers(mark.bbox, bbox):
+                    bars.append(mark.bbox)
     signals: set[ChartSignal] = set()
     if invisible > visible:
         signals.add("invisible_shapes")
@@ -359,4 +614,5 @@ __all__ = [
     "chart_signals",
     "drawn_marks",
     "drawn_rules",
+    "page_drawn_rules",
 ]

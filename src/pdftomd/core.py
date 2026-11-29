@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -15,14 +17,20 @@ if TYPE_CHECKING:
 
     from pdftomd.page_model import TableGrid
 
+from pdftomd.artefacts import (
+    discard_new_artefacts_on_error,
+    make_output_directory,
+)
 from pdftomd.cache import ResultCache, compute_cache_key, get_result_cache
 from pdftomd.concurrency import parallel_process_pages
-from pdftomd.embedded import collected_tables, extract_embedded_pages
+from pdftomd.embedded import collected_tables, read_embedded_pages
 from pdftomd.markers import (
     EMPTY_OCR_MARKER,
     LOW_CONFIDENCE_MARKER_PREFIX,
+    OCR_PAGE_RENDER_FAILED_WARNING,
     OCR_TIMEOUT_WARNING,
     format_extraction_summary,
+    has_marker_line,
     has_type3_font_warning,
     has_unmapped_glyph_warning,
     strip_extraction_summary,
@@ -38,8 +46,8 @@ from pdftomd.ocr import (
     OCR_DPI,
     append_backend_warning,
     emit_backend_stderr,
-    extract_ocr_pages,
     probe_ocr_backend,
+    read_ocr_pages,
 )
 from pdftomd.quality import (
     has_meaningful_text,
@@ -51,11 +59,19 @@ from pdftomd.types import (
     ExtractionOptions,
     PageResult,
     WarningKind,
+    require_positive_int_dpi,
 )
 
 
-def _as_page_result(item: PageResult | tuple[int, str]) -> PageResult:
-    """Convert a PageResult or legacy 2-tuple into a PageResult."""
+def _as_page_result(
+    item: PageResult | tuple[int, str], *, check_corruption: bool
+) -> PageResult:
+    """Convert a PageResult or legacy 2-tuple into a PageResult.
+
+    ``check_corruption`` gates the page-text corruption check. Only OCR
+    fallback routing reads ``is_corrupted``, so callers pass
+    ``options.ocr_fallback`` and skip the check when nothing would read it.
+    """
     res = (
         item
         if isinstance(item, PageResult)
@@ -67,7 +83,7 @@ def _as_page_result(item: PageResult | tuple[int, str]) -> PageResult:
     if "unmapped_glyphs" not in res_warnings and has_unmapped_glyph_warning(res.text):
         res_warnings.add("unmapped_glyphs")
     res.warnings = frozenset(res_warnings)
-    if not res.is_corrupted and is_text_corrupted(res.text):
+    if check_corruption and not res.is_corrupted and is_text_corrupted(res.text):
         res.is_corrupted = True
     if res.has_meaningful_text and not has_meaningful_text(res.text):
         res.has_meaningful_text = False
@@ -114,21 +130,42 @@ def _append_unavailable_warnings(
     pages: list[PageResult], routed: set[int], ocr_engine: str
 ) -> list[PageResult]:
     return [
-        PageResult(
-            page_number=p.page_number,
+        replace(
+            p,
             text=append_backend_warning(p.text, p.page_number, ocr_engine)
             if p.page_number in routed
             else p.text,
             warnings=_add_warning(p.warnings, "ocr_backend_unavailable")
             if p.page_number in routed
             else p.warnings,
-            is_corrupted=p.is_corrupted,
-            has_meaningful_text=p.has_meaningful_text,
-            has_readable_words=p.has_readable_words,
-            provenance=p.provenance,
         )
         for p in pages
     ]
+
+
+_OCR_FAILURE_PREFIXES = tuple(
+    warning[: warning.index("{")]
+    for warning in (OCR_TIMEOUT_WARNING, OCR_PAGE_RENDER_FAILED_WARNING)
+)
+
+
+def _is_failed_ocr_page(ocr_text: str) -> bool:
+    """Return True if an OCR page result carries a recognition or render failure."""
+    return any(has_marker_line(ocr_text, prefix) for prefix in _OCR_FAILURE_PREFIXES)
+
+
+def _keep_embedded_text(embedded_text: str, failed_ocr_text: str) -> str:
+    """Return the embedded text followed by a failed OCR page's markers.
+
+    The failed result's image references are dropped because the embedded text
+    already carries them; its failure marker and visual fallback link stay.
+    """
+    notes = [
+        part
+        for part in failed_ocr_text.split("\n\n")
+        if part.strip() and not part.startswith("![Image")
+    ]
+    return "\n\n".join(part for part in (embedded_text.rstrip(), *notes) if part)
 
 
 def _restore_native_headings(native_text: str, ocr_text: str) -> str:
@@ -157,45 +194,62 @@ def _restore_native_headings(native_text: str, ocr_text: str) -> str:
     return "".join(restored)
 
 
+def _page_has_recoverable_text(page: PageResult) -> bool:
+    """Ignore emitted image links while retaining matching text from the PDF."""
+    if not page._image_references:
+        return has_extracted_content(page.text.strip())
+    generated = Counter(page._image_references)
+    lines: list[str] = []
+    for line in page.text.strip().splitlines():
+        if generated[line]:
+            generated[line] -= 1
+        else:
+            lines.append(line)
+    return has_extracted_content("\n".join(lines))
+
+
+def _preserve_ocr_fallback_line(line: str) -> bool:
+    """Keep embedded warnings and glyph fallback references through OCR replacement."""
+    return line.startswith("<!-- extraction-warning") or "unmapped_fallback" in line
+
+
 def _merge_ocr(
-    pages: list[PageResult], ocr_results: dict[int, str | PageResult]
+    pages: list[PageResult], ocr_results: dict[int, PageResult]
 ) -> list[PageResult]:
     """Merge OCR text, retaining warnings and uniquely matched native headings."""
-
-    def _merge_page(page: PageResult) -> str:
-        raw_ocr = ocr_results.get(page.page_number)
-        if raw_ocr is None:
-            return page.text
-        ocr_text = raw_ocr.text if isinstance(raw_ocr, PageResult) else raw_ocr
+    merged: list[PageResult] = []
+    for page in pages:
+        ocr = ocr_results.get(page.page_number)
+        if ocr is None:
+            merged.append(page)
+            continue
+        if _is_failed_ocr_page(ocr.text):
+            merged.append(replace(page, text=_keep_embedded_text(page.text, ocr.text)))
+            continue
         preserved = "\n\n".join(
-            line
-            for line in page.text.splitlines()
-            if "extraction-warning" in line or "unmapped_fallback" in line
+            line for line in page.text.splitlines() if _preserve_ocr_fallback_line(line)
         )
-        if has_extracted_content(ocr_text):
-            ocr_text = _restore_native_headings(page.text, ocr_text)
-            return f"{preserved}\n\n{ocr_text}" if preserved else ocr_text
-        if (
-            "type3" in page.warnings
-            or "unmapped_glyphs" in page.warnings
+        if has_extracted_content(ocr.text):
+            ocr = replace(ocr, text=_restore_native_headings(page.text, ocr.text))
+        elif not (
+            page.warnings & {"type3", "unmapped_glyphs"}
             or page.is_corrupted
             or not has_extracted_content(page.text)
         ):
-            return f"{preserved}\n\n{ocr_text}" if preserved else ocr_text
-        return page.text
-
-    return [
-        PageResult(
-            page_number=p.page_number,
-            text=_merge_page(p),
-            warnings=p.warnings,
-            is_corrupted=p.is_corrupted,
-            has_meaningful_text=p.has_meaningful_text,
-            has_readable_words=p.has_readable_words,
-            provenance="ocr" if p.page_number in ocr_results else p.provenance,
+            merged.append(replace(page, provenance="ocr"))
+            continue
+        preserved_references = tuple(
+            link for link in page._image_references if _preserve_ocr_fallback_line(link)
         )
-        for p in pages
-    ]
+        merged.append(
+            replace(
+                page,
+                text=f"{preserved}\n\n{ocr.text}" if preserved else ocr.text,
+                provenance="ocr",
+                _image_references=preserved_references + ocr._image_references,
+            )
+        )
+    return merged
 
 
 def extract_text_from_pdf(
@@ -226,7 +280,7 @@ def extract_text_from_pdf(
 
     Raises:
         RuntimeError: If extraction fails, the PDF is encrypted/unhandled, or no text is recoverable.
-        ValueError: If ``ocr_dpi`` is not a positive integer.
+        ValueError: If ``ocr_dpi`` is not a positive ``int``.
     """
     if options is None:
         options = ExtractionOptions(
@@ -274,18 +328,31 @@ def extract_with_tables(
     from the result cache, or ``force_ocr`` bypassed the embedded path), and the
     caller must analyze the pages for tables itself.
 
+    A run that raises leaves behind nothing it created: the images directory
+    if the run made it, and any file the run newly wrote there or the OCR page
+    images it wrote beside ``output_file``.
+
     Raises:
         RuntimeError: If extraction fails, the PDF is encrypted/unhandled, or no text is recoverable.
-        ValueError: If ``ocr_dpi`` is not a positive integer.
+        ValueError: If ``ocr_dpi`` is not a positive ``int``.
     """
+    with discard_new_artefacts_on_error(
+        images_output=options.images_output, output_file=options.output_file
+    ):
+        return _extract_with_tables(pdf_path, options, collect_tables=collect_tables)
+
+
+def _extract_with_tables(
+    pdf_path: Path, options: ExtractionOptions, *, collect_tables: bool
+) -> tuple[str, list[tuple[int, TableGrid]] | None]:
+    """Run the pipeline of :func:`extract_with_tables`, leaving cleanup to it."""
     page_breaks, force_ocr = options.page_breaks, options.force_ocr
     pages, images_output = options.pages, options.images_output
     output_file, workers = options.output_file, options.workers
     ocr_dpi, ocr_engine = options.ocr_dpi, options.ocr_engine
     fast, cache_dir = options.fast, options.cache_dir
     tables: list[tuple[int, TableGrid]] | None = None
-    if ocr_dpi <= 0:
-        raise ValueError("ocr_dpi must be a positive integer")
+    require_positive_int_dpi(ocr_dpi, "ocr_dpi")
 
     cache = (
         get_result_cache()
@@ -293,8 +360,13 @@ def extract_with_tables(
         else ResultCache(cache_dir)
     )
     metadata = get_pdf_metadata(pdf_path, assess=False)
+    locked_message = f"PDF is password-protected: {pdf_path}. Decrypt it first."
     if metadata["page_count"] is None:
-        raise RuntimeError(f"PDF is password-protected: {pdf_path}. Decrypt it first.")
+        raise RuntimeError(locked_message)
+    if metadata["needs_password"] and (force_ocr or options.ocr_fallback):
+        # OCR paths open pages directly; a locked document must fail here, not
+        # as PyMuPDF's ValueError from the OCR page reader.
+        raise RuntimeError(locked_message)
     page_numbers = selected_page_numbers(metadata["page_count"], pages)
 
     cache_key: str | None = None
@@ -312,7 +384,7 @@ def extract_with_tables(
                 return _apply_summary_option(cached, options), None
 
     if images_output:
-        images_output.mkdir(parents=True, exist_ok=True)
+        make_output_directory(images_output)
 
     ocr_fallback_triggered = False
     backend_degraded = False
@@ -321,7 +393,7 @@ def extract_with_tables(
         if not backend_available:
             emit_backend_stderr(backend_message)
             backend_degraded = True
-            raw_pages = extract_embedded_pages(
+            raw_pages = read_embedded_pages(
                 pdf_path,
                 page_numbers,
                 images_output=images_output,
@@ -332,13 +404,16 @@ def extract_with_tables(
             )
             if collect_tables:
                 tables = collected_tables(raw_pages)
-            page_results = [_as_page_result(p) for p in raw_pages]
+            page_results = [
+                _as_page_result(p, check_corruption=options.ocr_fallback)
+                for p in raw_pages
+            ]
             extracted_pages = _append_unavailable_warnings(
                 page_results, {p.page_number for p in page_results}, ocr_engine
             )
         else:
             raw_pages = parallel_process_pages(
-                extract_ocr_pages,
+                read_ocr_pages,
                 pdf_path,
                 page_numbers,
                 workers=workers,
@@ -347,9 +422,43 @@ def extract_with_tables(
                 ocr_dpi=ocr_dpi,
                 ocr_engine=ocr_engine,
             )
-            extracted_pages = [_as_page_result(p) for p in raw_pages]
+            extracted_pages = [
+                _as_page_result(p, check_corruption=options.ocr_fallback)
+                for p in raw_pages
+            ]
+            if any(_is_failed_ocr_page(p.text) for p in extracted_pages):
+                embedded_pages = {
+                    p.page_number: p
+                    for p in map(
+                        partial(_as_page_result, check_corruption=options.ocr_fallback),
+                        read_embedded_pages(
+                            pdf_path,
+                            page_numbers,
+                            images_output=images_output,
+                            output_file=output_file,
+                            workers=workers,
+                            fast=fast,
+                        ),
+                    )
+                }
+                extracted_pages = [
+                    PageResult(
+                        page_number=p.page_number,
+                        text=_keep_embedded_text(
+                            embedded_pages[p.page_number].text, p.text
+                        ),
+                        warnings=p.warnings,
+                        provenance="embedded",
+                        _image_references=embedded_pages[
+                            p.page_number
+                        ]._image_references,
+                    )
+                    if _is_failed_ocr_page(p.text)
+                    else p
+                    for p in extracted_pages
+                ]
     else:
-        raw_pages = extract_embedded_pages(
+        raw_pages = read_embedded_pages(
             pdf_path,
             page_numbers,
             images_output=images_output,
@@ -360,7 +469,9 @@ def extract_with_tables(
         )
         if collect_tables:
             tables = collected_tables(raw_pages)
-        page_results = [_as_page_result(p) for p in raw_pages]
+        page_results = [
+            _as_page_result(p, check_corruption=options.ocr_fallback) for p in raw_pages
+        ]
         pages_needing_ocr = _route_ocr_pages(page_results, options)
         if pages_needing_ocr:
             backend_available, backend_message = probe_ocr_backend(ocr_engine)
@@ -373,7 +484,7 @@ def extract_with_tables(
             else:
                 ocr_fallback_triggered = True
                 raw_ocr_pages = parallel_process_pages(
-                    extract_ocr_pages,
+                    read_ocr_pages,
                     pdf_path,
                     pages_needing_ocr,
                     workers=workers,
@@ -382,10 +493,11 @@ def extract_with_tables(
                     ocr_dpi=ocr_dpi,
                     ocr_engine=ocr_engine,
                 )
-                ocr_results_list = [_as_page_result(p) for p in raw_ocr_pages]
-                ocr_results: dict[int, str | PageResult] = {
-                    p.page_number: p.text for p in ocr_results_list
-                }
+                ocr_results_list = [
+                    _as_page_result(p, check_corruption=options.ocr_fallback)
+                    for p in raw_ocr_pages
+                ]
+                ocr_results = {p.page_number: p for p in ocr_results_list}
                 extracted_pages = _merge_ocr(page_results, ocr_results)
         else:
             extracted_pages = page_results
@@ -395,12 +507,17 @@ def extract_with_tables(
     )
     summary_comment = format_extraction_summary(pages_with_warnings, warning_counts)
     text = f"{summary_comment}\n\n{text}"
-    if has_extracted_content(text) or backend_degraded:
+    has_text = (
+        has_extracted_content(text)
+        if images_output is None
+        else any(_page_has_recoverable_text(page) for page in extracted_pages)
+    )
+    if has_text or backend_degraded:
         _timeout_prefix = OCR_TIMEOUT_WARNING[: OCR_TIMEOUT_WARNING.index("{")]
         timeout_or_failure = (
-            _timeout_prefix in text
-            or EMPTY_OCR_MARKER in text
-            or LOW_CONFIDENCE_MARKER_PREFIX in text
+            has_marker_line(text, _timeout_prefix)
+            or has_marker_line(text, EMPTY_OCR_MARKER)
+            or has_marker_line(text, LOW_CONFIDENCE_MARKER_PREFIX)
             or "ocr_page_render_failed" in warning_counts
             or "embedded_extraction_failed" in warning_counts
             or "table_detection_failed" in warning_counts

@@ -5,8 +5,9 @@ from __future__ import annotations
 import logging
 from io import BytesIO
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
+from pdftomd.artefacts import discard_new_artefacts_on_error
 from pdftomd.concurrency import parallel_process_pages
 from pdftomd.markers import (
     EMPTY_OCR_MARKER,
@@ -17,16 +18,23 @@ from pdftomd.markers import (
     OCR_TIMEOUT_WARNING,
     TYPE3_FONT_WARNING,
     UNMAPPED_GLYPH_WARNING,
+    neutralise_marker_lookalikes,
 )
-from pdftomd.metadata import format_pages, get_pdf_metadata
+from pdftomd.metadata import (
+    format_pages,
+    get_pdf_metadata,
+    require_unlocked_pdf,
+)
 from pdftomd.quality import is_text_corrupted
 from pdftomd.stderr_warnings import emit_warning
 from pdftomd.table_format import source_qualified_name
 from pdftomd.tesseract import (
     probe_ocr_backend,
     tesseract_exception_types,
+    tesseract_orientation,
     tesseract_recognition,
 )
+from pdftomd.types import PageResult, require_positive_int_dpi
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -108,48 +116,62 @@ def _page_render_failure_types(fitz: Any) -> tuple[type[Exception], ...]:
     )
 
 
-def _unrenderable_page_result(page_number: int, exc: Exception) -> tuple[int, str]:
+def _unrenderable_page_result(page_number: int, exc: Exception) -> PageResult:
     """Mark a page MuPDF could not load or render with the OCR failure warning."""
     emit_warning(
         logger, f"Warning: OCR could not load or render page {page_number}: {exc}"
     )
-    return page_number, OCR_PAGE_RENDER_FAILED_WARNING.format(page_number=page_number)
+    return PageResult(
+        page_number,
+        OCR_PAGE_RENDER_FAILED_WARNING.format(page_number=page_number),
+    )
 
 
 def _execute_osd_rotation(
     image: Any,
     state: tuple[str, float, int, bool],
     *,
-    pytesseract_mod: Any,
     recognize_fn: Callable[[Any], tuple[str, float, int, bool]],
     better_fn: Callable[[str, float, int, bool], bool],
+    failure_types: tuple[type[BaseException], ...],
 ) -> tuple[Any, tuple[str, float, int, bool], Any]:
-    """Attempt OSD rotation-deskew (90/180/270°) with timeout."""
+    """Attempt OSD rotation-deskew (90/180/270°) with timeout.
+
+    The OSD call runs the same resolved command as recognition, per call,
+    without changing pytesseract's module-global command. Tesseract
+    recognition failures (``failure_types``), a command that cannot be found or
+    started, and unparsable OSD output are skipped; other Python and argument
+    errors propagate (OCR-6).
+    """
     adopted: Any = None
     try:
-        osd = pytesseract_mod.image_to_osd(image, timeout=60)
-        rotate_angle = 0
-        if isinstance(osd, dict):
-            rotate_angle = int(osd.get("rotate", 0))
-        else:
-            for line in str(osd).splitlines():
-                if "Rotate:" in line:
-                    rotate_angle = int(line.split(":")[1].strip())
-                    break
-        if rotate_angle in (90, 180, 270):
-            rotated_img = image.rotate(360 - rotate_angle, expand=True)
-            try:
-                cand = recognize_fn(rotated_img)
-                if better_fn(*cand):
-                    state = cand
-                    old_image, image, rotated_img = image, rotated_img, None
-                    adopted = image
-                    old_image.close()
-            finally:
-                if rotated_img is not None:
-                    rotated_img.close()
-    except Exception as exc:
+        osd = tesseract_orientation(image, timeout=60)
+    except (*failure_types, OSError) as exc:
         logger.debug("OSD rotation attempt failed: %s", exc)
+        return image, state, adopted
+    try:
+        rotate_angle = 0
+        for line in osd.splitlines():
+            if "Rotate:" in line:
+                rotate_angle = int(line.split(":")[1].strip())
+                break
+    except (ValueError, TypeError) as exc:
+        logger.debug("Unparsable OSD output skipped: %s", exc)
+        return image, state, adopted
+    if rotate_angle in (90, 180, 270):
+        rotated_img = image.rotate(360 - rotate_angle, expand=True)
+        try:
+            cand = recognize_fn(rotated_img)
+            if better_fn(*cand):
+                state = cand
+                old_image, image, rotated_img = image, rotated_img, None
+                adopted = image
+                old_image.close()
+        except failure_types as exc:
+            logger.debug("OSD rotation attempt failed: %s", exc)
+        finally:
+            if rotated_img is not None:
+                rotated_img.close()
     return image, state, adopted
 
 
@@ -166,8 +188,8 @@ def _assemble_ocr_page_result(
     fallback_dir: Path | None,
     output_file: Path | None,
     pdf_path: Path | None = None,
-) -> tuple[int, str]:
-    """Assemble markdown text, warning markers, and fallback images for an OCR page."""
+) -> PageResult:
+    """Assemble OCR Markdown and retain the provenance of its embedded image links."""
     from pdftomd.rendering import (
         extract_page_images,
         write_ocr_page_visual_fallback,
@@ -195,14 +217,16 @@ def _assemble_ocr_page_result(
             page_parts.append(
                 template.format(conf_val=conf_val, fallback_filename=fallback_filename)
             )
-        page_parts.append(ocr_text)
+        page_parts.append(neutralise_marker_lookalikes(ocr_text))
 
-    if images_output:
-        img_refs = extract_page_images(
+    image_references = (
+        extract_page_images(
             doc, page, page_number, images_output, output_file, pdf_path
         )
-        if img_refs:
-            page_parts.extend(img_refs)
+        if images_output
+        else []
+    )
+    page_parts.extend(image_references)
 
     if fallback_dir is not None:
         visual_fallback = write_ocr_page_visual_fallback(
@@ -215,7 +239,11 @@ def _assemble_ocr_page_result(
         if visual_fallback:
             page_parts.append(visual_fallback)
 
-    return page_number, "\n\n".join(page_parts)
+    return PageResult(
+        page_number,
+        "\n\n".join(page_parts),
+        _image_references=tuple(image_references),
+    )
 
 
 def _better_ocr_state(
@@ -261,18 +289,66 @@ def extract_ocr_pages(
     A page MuPDF cannot load or render gets the ``ocr_page_render_failed``
     marker instead of raising, so the remaining pages are still recognized.
 
+    A call that raises leaves behind no OCR page image or images directory it
+    created.
+
     Raises:
-        RuntimeError: If PyMuPDF, pytesseract, or the Tesseract binary is unavailable.
-        ValueError: If ``ocr_engine`` is invalid or ``ocr_dpi`` is not positive.
+        RuntimeError: If PyMuPDF, pytesseract, or the Tesseract binary is
+            unavailable, or the PDF is password-protected.
+        ValueError: If ``ocr_engine`` is invalid or ``ocr_dpi`` is not a positive
+            ``int``.
     """
+    results = read_ocr_pages(
+        pdf_path, page_numbers, images_output, output_file, ocr_dpi, ocr_engine
+    )
+    return [(number, text) for number, text in results]
+
+
+def read_ocr_pages(
+    pdf_path: Path,
+    page_numbers: list[int],
+    images_output: Path | None = None,
+    output_file: Path | None = None,
+    ocr_dpi: int = OCR_DPI,
+    ocr_engine: Literal["tesseract", "rapid"] = "tesseract",
+) -> list[tuple[int, str]]:
+    """Return tuple-compatible worker results with recovery evidence attached.
+
+    The returned list contains PageResult objects. The tuple annotation matches
+    the page worker interface.
+
+    Raises:
+        RuntimeError: If the PDF is locked or the OCR backend cannot run.
+        ValueError: If the engine or DPI is invalid.
+    """
+    with discard_new_artefacts_on_error(
+        images_output=images_output, output_file=output_file
+    ):
+        return cast(
+            "list[tuple[int, str]]",
+            _extract_ocr_pages(
+                pdf_path, page_numbers, images_output, output_file, ocr_dpi, ocr_engine
+            ),
+        )
+
+
+def _extract_ocr_pages(
+    pdf_path: Path,
+    page_numbers: list[int],
+    images_output: Path | None,
+    output_file: Path | None,
+    ocr_dpi: int,
+    ocr_engine: Literal["tesseract", "rapid"],
+) -> list[PageResult]:
+    """OCR the pages for :func:`extract_ocr_pages`, leaving cleanup to it."""
     if ocr_engine not in ("tesseract", "rapid"):
         raise ValueError('ocr_engine must be "tesseract" or "rapid"')
     if ocr_engine == "rapid":
-        return extract_rapid_pages(
+        return _extract_rapid_pages(
             pdf_path, page_numbers, images_output, output_file, ocr_dpi
         )
-    if ocr_dpi <= 0:
-        raise ValueError("ocr_dpi must be a positive integer")
+    require_positive_int_dpi(ocr_dpi, "ocr_dpi")
+    require_unlocked_pdf(pdf_path, get_pdf_metadata(pdf_path, assess=False))
 
     try:
         import pymupdf as fitz
@@ -312,7 +388,7 @@ def extract_ocr_pages(
             )
         return text_out, 0.0, (len(text_out.split()) if text_out else 0), False
 
-    pages: list[tuple[int, str]] = []
+    pages: list[PageResult] = []
     matrix = fitz.Matrix(ocr_dpi / 72, ocr_dpi / 72)
     fallback_dir = images_output or (output_file.parent if output_file else None)
 
@@ -335,9 +411,9 @@ def extract_ocr_pages(
                             image, state, adopted = _execute_osd_rotation(
                                 image,
                                 state,
-                                pytesseract_mod=pytesseract,
                                 recognize_fn=_recognize,
                                 better_fn=lambda *c: _better_ocr_state(state, *c),
+                                failure_types=ocr_failure_exceptions,
                             )
                             if _is_weak_ocr_state(state, True):
                                 for retry_template in PSM_RETRY_CONFIGS:
@@ -346,7 +422,7 @@ def extract_ocr_pages(
                                         cand = _recognize(image, config=retry_config)
                                         if _better_ocr_state(state, *cand):
                                             state = cand
-                                    except Exception as exc:
+                                    except ocr_failure_exceptions as exc:
                                         logger.debug(
                                             "PSM retry (%s) failed on page %d: %s",
                                             retry_config,
@@ -405,13 +481,34 @@ def extract_rapid_pages(
     A page MuPDF cannot load or render gets the ``ocr_page_render_failed``
     marker instead of raising, so the remaining pages are still recognized.
 
+    A call that raises leaves behind no OCR page image or images directory it
+    created.
+
     Raises:
-        RuntimeError: If ``rapidocr``, ``onnxruntime``, ``cv2``, or PyMuPDF
-            are missing, or if the RapidOCR engine fails to initialize.
-        ValueError: If ``ocr_dpi`` is not a positive integer.
+        RuntimeError: If the PDF is password-protected (checked first), if
+            ``rapidocr``, ``onnxruntime``, ``cv2``, or PyMuPDF are missing, or
+            if the RapidOCR engine fails to initialize.
+        ValueError: If ``ocr_dpi`` is not a positive ``int``.
     """
-    if ocr_dpi <= 0:
-        raise ValueError("ocr_dpi must be a positive integer")
+    with discard_new_artefacts_on_error(
+        images_output=images_output, output_file=output_file
+    ):
+        results = _extract_rapid_pages(
+            pdf_path, page_numbers, images_output, output_file, ocr_dpi
+        )
+        return [(number, text) for number, text in results]
+
+
+def _extract_rapid_pages(
+    pdf_path: Path,
+    page_numbers: list[int],
+    images_output: Path | None,
+    output_file: Path | None,
+    ocr_dpi: int,
+) -> list[PageResult]:
+    """OCR the pages for :func:`extract_rapid_pages`, leaving cleanup to it."""
+    require_positive_int_dpi(ocr_dpi, "ocr_dpi")
+    require_unlocked_pdf(pdf_path, get_pdf_metadata(pdf_path, assess=False))
     try:
         import pymupdf as fitz
     except ModuleNotFoundError as exc:
@@ -437,7 +534,7 @@ def extract_rapid_pages(
             "Rapid OCR engine initialization failed "
             f"({exc}); check the model download/cache and onnxruntime setup."
         ) from exc
-    pages: list[tuple[int, str]] = []
+    pages: list[PageResult] = []
     matrix = fitz.Matrix(ocr_dpi / 72, ocr_dpi / 72)
     fallback_dir = images_output or (output_file.parent if output_file else None)
     pdf_path = Path(pdf_path)
@@ -459,9 +556,11 @@ def extract_rapid_pages(
                 else:
                     bgr = samples.reshape((pix.height, pix.width, channels))[:, :, :3]
                     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+                ocr_failed = False
                 try:
                     out = engine(gray)
                 except Exception as exc:
+                    ocr_failed = True
                     emit_warning(
                         logger,
                         f"Warning: Rapid OCR failed on page {page_number}: {exc}",
@@ -487,7 +586,7 @@ def extract_rapid_pages(
                     page_number,
                     pix,
                     state,
-                    False,
+                    ocr_failed,
                     f"{OCR_PROVENANCE}[rapid]",
                     fb,
                     images_output,
@@ -514,14 +613,45 @@ def extract_ocr_text(
 ) -> str:
     """OCR selected PDF pages with optional concurrency and return formatted Markdown.
 
+    A call that raises leaves behind no OCR page image or images directory it
+    created.
+
     Raises:
-        RuntimeError: If OCR engine dependencies are missing.
-        ValueError: If ``ocr_dpi`` is not a positive integer.
+        RuntimeError: If OCR engine dependencies are missing or the PDF is
+            password-protected.
+        ValueError: If ``ocr_dpi`` is not a positive ``int``.
     """
-    if ocr_dpi <= 0:
-        raise ValueError("ocr_dpi must be a positive integer")
+    with discard_new_artefacts_on_error(
+        images_output=images_output, output_file=output_file
+    ):
+        return _extract_ocr_text(
+            pdf_path,
+            page_breaks=page_breaks,
+            page_numbers=page_numbers,
+            images_output=images_output,
+            output_file=output_file,
+            workers=workers,
+            ocr_dpi=ocr_dpi,
+            ocr_engine=ocr_engine,
+        )
+
+
+def _extract_ocr_text(
+    pdf_path: Path,
+    *,
+    page_breaks: bool,
+    page_numbers: list[int] | None,
+    images_output: Path | None,
+    output_file: Path | None,
+    workers: int | None,
+    ocr_dpi: int,
+    ocr_engine: Literal["tesseract", "rapid"],
+) -> str:
+    """OCR the pages for :func:`extract_ocr_text`, leaving cleanup to it."""
+    require_positive_int_dpi(ocr_dpi, "ocr_dpi")
+    meta = get_pdf_metadata(pdf_path, assess=False)
+    require_unlocked_pdf(pdf_path, meta)
     if page_numbers is None:
-        meta = get_pdf_metadata(pdf_path, assess=False)
         page_numbers = list(range(1, meta["page_count"] + 1))
     pages = parallel_process_pages(
         extract_ocr_pages,

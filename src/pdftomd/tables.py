@@ -5,9 +5,14 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
+from pdftomd.concurrency import MAX_PAGES_PER_CHUNK
 from pdftomd.core import extract_with_tables
 from pdftomd.embedded import document_font_stats, process_embedded_chunk
-from pdftomd.metadata import get_pdf_metadata, selected_page_numbers
+from pdftomd.metadata import (
+    get_pdf_metadata,
+    require_unlocked_pdf,
+    selected_page_numbers,
+)
 
 if TYPE_CHECKING:
     from pdftomd.page_model import TableGrid
@@ -38,6 +43,8 @@ def extract_tables_with_bboxes(
     page and output order, so both outputs share one table source and one
     empty-table filter. Empty cells are ``""``. A page whose analysis or
     rendering fails contributes no tables, as it contributes none inline.
+    Pages are analyzed in bounded chunks of at most ``MAX_PAGES_PER_CHUNK``;
+    the document font statistics are read once over all selected pages.
 
     Raises:
         RuntimeError: If the PDF is password-protected.
@@ -45,9 +52,8 @@ def extract_tables_with_bboxes(
     """
     pdf_path = Path(pdf_path)
     metadata = get_pdf_metadata(pdf_path, assess=False)
+    require_unlocked_pdf(pdf_path, metadata)
     page_count = metadata["page_count"]
-    if page_count is None:
-        raise RuntimeError(f"PDF is password-protected: {pdf_path}. Decrypt it first.")
     if pages is None or isinstance(pages, str):
         page_numbers = selected_page_numbers(page_count, pages)
     else:
@@ -57,15 +63,18 @@ def extract_tables_with_bboxes(
         return []
 
     base_size, heading_tiers = document_font_stats(pdf_path, page_numbers)
-    rendered: list[tuple[int, TableGrid]] = []
-    process_embedded_chunk(
-        pdf_path,
-        page_numbers,
-        base_size=base_size,
-        heading_tiers=heading_tiers,
-        tables=rendered,
-    )
-    return _detected_tables(rendered)
+    detected: list[DetectedTable] = []
+    for start in range(0, len(page_numbers), MAX_PAGES_PER_CHUNK):
+        rendered: list[tuple[int, TableGrid]] = []
+        process_embedded_chunk(
+            pdf_path,
+            page_numbers[start : start + MAX_PAGES_PER_CHUNK],
+            base_size=base_size,
+            heading_tiers=heading_tiers,
+            tables=rendered,
+        )
+        detected.extend(_detected_tables(rendered))
+    return detected
 
 
 def _detected_tables(rendered: list[tuple[int, TableGrid]]) -> list[DetectedTable]:

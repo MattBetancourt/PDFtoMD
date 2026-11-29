@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -31,6 +31,21 @@ class BlockType(IntEnum):
 
 
 DEFAULT_CACHE_SENTINEL = "..."
+
+
+def require_positive_int_dpi(value: object, name: str) -> None:
+    """Validate a resolution option.
+
+    Args:
+        value: The resolution passed by the caller.
+        name: The option name used in the error message.
+
+    Raises:
+        ValueError: If ``value`` is not an ``int`` (a ``bool`` is not one here)
+            or is not positive.
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
 
 
 @dataclass(frozen=True)
@@ -63,6 +78,8 @@ class PageResult:
     has_meaningful_text: bool = True
     has_readable_words: bool = True
     provenance: str = "native"
+    # Actual generated embedded-image links, tracked separately from drawn text.
+    _image_references: tuple[str, ...] = field(default=(), repr=False, kw_only=True)
 
     def __iter__(self) -> Iterator[Any]:
         """Yield page_number and text for backwards-compatible 2-tuple unpacking."""

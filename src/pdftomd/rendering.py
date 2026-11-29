@@ -6,11 +6,20 @@ import logging
 import os
 import re
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
+from pdftomd.artefacts import (
+    discard_new_artefacts_on_error,
+    make_output_directory,
+    publish_output,
+)
 from pdftomd.stderr_warnings import emit_warning
 from pdftomd.table_format import source_id, source_qualified_name
+from pdftomd.types import require_positive_int_dpi
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +30,7 @@ _IMAGE_EXTENSION_RESERVE = "." + "x" * 7
 # ``img_p<page>_b<block>.<ext>`` preceded by nothing (legacy) or the whole
 # ``<stem>_<12 hex>_`` source prefix, so a stem like ``foo_img_p1_b2`` cannot match.
 _EMBEDDED_IMAGE_NAME = re.compile(r"^(?:.*_[0-9a-f]{12}_)?img_p(\d+)_b(\d+)\.")
+_VECTOR_FIGURE_NAME = re.compile(r"^(?:.*_[0-9a-f]{12}_)?vec_p(\d+)_r(\d+)\.")
 _FALLBACK_IMAGE_NAME = re.compile(r"^(?:.*_)?page_(\d+)_(?:ocr|rapid)_fallback\.")
 
 
@@ -62,11 +72,12 @@ def write_ocr_page_visual_fallback(
     """Save an OCR-rendered page image and return a Markdown reference link."""
     if images_output is None:
         return None
-    images_output.mkdir(parents=True, exist_ok=True)
+    make_output_directory(images_output)
     stem = fallback_stem or f"page_{page_number:03}_ocr_fallback"
     image_path = images_output / f"{stem}.png"
     try:
-        pix.save(str(image_path))
+        with publish_output(image_path) as temporary:
+            pix.save(str(temporary))
     except Exception as exc:
         emit_warning(
             logger,
@@ -87,7 +98,7 @@ def persist_page_image(
     block_no: int,
     bbox: tuple[float, float, float, float] | list[float],
     images_output: Path,
-    image_info_list: list[dict[str, Any]],
+    image_info: Callable[[], list[dict[str, Any]]],
     raw_image_bytes: bytes | None = None,
     raw_image_ext: str = "png",
     output_file: Path | None = None,
@@ -102,7 +113,11 @@ def persist_page_image(
         block_no: Block index of the image within the page.
         bbox: Bounding box tuple or list (x0, y0, x1, y1) defining image geometry.
         images_output: Directory path where the image file should be persisted.
-        image_info_list: List of image metadata dictionaries from page.get_image_info().
+        image_info: Zero-argument callable returning the page's image metadata
+            dictionaries (``page.get_image_info(xrefs=True)``). It is called only
+            when the raw bytes are missing or unwritable and the xref must be
+            looked up, so a page whose images all carry raw bytes never reads it.
+            The caller memoizes it when several images share the page.
         raw_image_bytes: Optional raw bytes of the image if already extracted.
         raw_image_ext: File extension for raw image bytes (default: 'png').
         output_file: Optional destination file path used to resolve relative Markdown links.
@@ -118,7 +133,7 @@ def persist_page_image(
     if width < 30 or height < 30:
         return None
 
-    images_output.mkdir(parents=True, exist_ok=True)
+    make_output_directory(images_output)
     img_saved = False
     stem = _image_stem(pdf_path, page_number, block_no)
     img_path = images_output / f"{stem}.png"
@@ -127,14 +142,15 @@ def persist_page_image(
         ext = raw_image_ext or "png"
         img_path = images_output / f"{stem}.{ext}"
         try:
-            img_path.write_bytes(raw_image_bytes)
+            with publish_output(img_path) as temporary:
+                temporary.write_bytes(raw_image_bytes)
             img_saved = True
         except Exception:
             img_saved = False
 
     if not img_saved:
         xref = 0
-        for info in image_info_list:
+        for info in image_info():
             ib = info.get("bbox", (0, 0, 0, 0))
             if abs(ib[0] - x0) < 2.0 and abs(ib[1] - y0) < 2.0:
                 xref = info.get("xref", 0)
@@ -145,7 +161,8 @@ def persist_page_image(
                 if base_img and "image" in base_img:
                     ext = base_img.get("ext", "png")
                     img_path = images_output / f"{stem}.{ext}"
-                    img_path.write_bytes(base_img["image"])
+                    with publish_output(img_path) as temporary:
+                        temporary.write_bytes(base_img["image"])
                     img_saved = True
             except Exception:
                 img_saved = False
@@ -155,7 +172,8 @@ def persist_page_image(
             import pymupdf as fitz  # pymupdf is canonical; fitz is the deprecated alias
 
             pix = page.get_pixmap(clip=fitz.Rect(x0, y0, x1, y1))
-            pix.save(str(img_path))
+            with publish_output(img_path) as temporary:
+                pix.save(str(temporary))
             img_saved = True
         except Exception:
             pass
@@ -165,6 +183,53 @@ def persist_page_image(
         return f"![Image p{page_number}_b{block_no}]({rel_path})"
 
     return None
+
+
+def persist_vector_figure(
+    page: Any,
+    page_number: int,
+    region_index: int,
+    bbox: tuple[float, float, float, float] | list[float],
+    images_output: Path,
+    *,
+    dpi: int = 150,
+    output_file: Path | None = None,
+    pdf_path: Path | None = None,
+) -> str | None:
+    """Render one dense vector-figure region to PNG and return its Markdown link.
+
+    ``bbox`` shares the native, unrotated text/image frame. Translate to the
+    derotated page origin, rotate once, and clamp to the displayed page before
+    rasterizing at ``dpi`` DPI. The origin adjustment accounts for UserUnit
+    scaling when PyMuPDF's rotation matrix uses unscaled CropBox dimensions.
+    """
+    import pymupdf
+
+    native_rect = page.rect * page.derotation_matrix
+    raw_rect = pymupdf.Rect(
+        bbox[0] + native_rect.x0,
+        bbox[1] + native_rect.y0,
+        bbox[2] + native_rect.x0,
+        bbox[3] + native_rect.y0,
+    )
+    rotated_rect = raw_rect * page.rotation_matrix & page.rect
+    if rotated_rect.is_empty or rotated_rect.width <= 0 or rotated_rect.height <= 0:
+        return None
+
+    pix = page.get_pixmap(dpi=dpi, clip=rotated_rect, alpha=False)
+    if pix.width <= 0 or pix.height <= 0:
+        return None
+
+    make_output_directory(images_output)
+    filename = source_qualified_name(
+        pdf_path, f"vec_p{page_number}_r{region_index}.png"
+    )
+    img_path = images_output / filename
+    with publish_output(img_path) as temporary:
+        pix.save(str(temporary))
+
+    rel_path = format_image_path(img_path, output_file)
+    return f"![Vector figure p{page_number}_r{region_index}]({rel_path})"
 
 
 def extract_page_images(
@@ -187,14 +252,21 @@ def extract_page_images(
 
     Returns:
         list[str]: List of Markdown image reference links for all successfully extracted images.
+            ``page.get_image_info`` is read once, on the first image block that passes
+            the size gate; a failure there aborts the page's image loop with a warning.
     """
-    images_output.mkdir(parents=True, exist_ok=True)
+    make_output_directory(images_output)
     image_refs: list[str] = []
     try:
         import pymupdf as fitz  # pymupdf is canonical; fitz is the deprecated alias
 
         blocks = page.get_text("blocks", flags=fitz.TEXT_PRESERVE_IMAGES, sort=True)
-        image_info_list = page.get_image_info(xrefs=True)
+        image_info_memo: list[list[dict[str, Any]]] = []
+
+        def _image_info() -> list[dict[str, Any]]:
+            if not image_info_memo:
+                image_info_memo.append(page.get_image_info(xrefs=True))
+            return image_info_memo[0]
 
         for b in blocks:
             if b[6] != 1:
@@ -206,7 +278,7 @@ def extract_page_images(
                 block_no=b[5],
                 bbox=(b[0], b[1], b[2], b[3]),
                 images_output=images_output,
-                image_info_list=image_info_list,
+                image_info=_image_info,
                 output_file=output_file,
                 pdf_path=pdf_path,
             )
@@ -244,7 +316,8 @@ def list_page_images(pdf_path: Path, pages: str | None = None) -> list[dict[str,
         ``kept`` (bool), and ``predicted_stem`` (str), in page order.
 
     Raises:
-        RuntimeError: If PyMuPDF (fitz) is not installed.
+        RuntimeError: If PyMuPDF (fitz) is not installed or the PDF is
+            password-protected.
         ValueError: If pages contains invalid numbers, malformed ranges, or
             out-of-bounds page numbers.
     """
@@ -256,9 +329,14 @@ def list_page_images(pdf_path: Path, pages: str | None = None) -> list[dict[str,
             "`pip install -e .`."
         ) from exc
 
-    from pdftomd.metadata import get_pdf_metadata, selected_page_numbers
+    from pdftomd.metadata import (
+        get_pdf_metadata,
+        require_unlocked_pdf,
+        selected_page_numbers,
+    )
 
     metadata = get_pdf_metadata(pdf_path, assess=False)
+    require_unlocked_pdf(pdf_path, metadata)
     page_numbers = selected_page_numbers(metadata["page_count"], pages)
     inventory: list[dict[str, Any]] = []
 
@@ -297,7 +375,8 @@ def write_contact_sheets(
     """Render labeled grid montage contact sheets of extracted images.
 
     Only files named ``[<pdf-stem>_<source-id>_]img_p<page>_b<block>.<ext>``
-    (embedded raster images) or ``*page_<page>_ocr_fallback.<ext>`` /
+    (embedded raster images), ``[<pdf-stem>_<source-id>_]vec_p<page>_r<idx>.<ext>``
+    (rendered dense vector figures), or ``*page_<page>_ocr_fallback.<ext>`` /
     ``*page_<page>_rapid_fallback.<ext>`` (OCR-path page renders) are
     packed, sorted by page then block. With ``pdf_path`` only that
     document's source-qualified files are packed, so a directory shared by
@@ -328,20 +407,23 @@ def write_contact_sheets(
     source_marker = (
         re.compile(
             rf"_{source_id(pdf_path)}_"
-            r"(?:img_p\d+_b\d+|page_\d+_(?:ocr|rapid)_fallback)\."
+            r"(?:img_p\d+_b\d+|vec_p\d+_r\d+|page_\d+_(?:ocr|rapid)_fallback)\."
         )
         if pdf_path
         else None
     )
 
-    def _img_sort_key(p: Path) -> tuple[int, int, int, str]:
+    def _img_sort_key(p: Path) -> tuple[int, int, int, int, str]:
         m = _EMBEDDED_IMAGE_NAME.match(p.name)
         if m:
-            return (0, int(m.group(1)), int(m.group(2)), p.name)
+            return (0, int(m.group(1)), 0, int(m.group(2)), p.name)
+        m_vec = _VECTOR_FIGURE_NAME.match(p.name)
+        if m_vec:
+            return (0, int(m_vec.group(1)), 1, int(m_vec.group(2)), p.name)
         m_fallback = _FALLBACK_IMAGE_NAME.match(p.name)
         if m_fallback:
-            return (1, int(m_fallback.group(1)), 0, p.name)
-        return (2, 999999, 999999, p.name)
+            return (1, int(m_fallback.group(1)), 0, 0, p.name)
+        return (2, 999999, 0, 999999, p.name)
 
     image_extensions = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"}
     image_paths = [
@@ -350,7 +432,11 @@ def write_contact_sheets(
         if p.is_file()
         and p.suffix.lower() in image_extensions
         and (source_marker is None or source_marker.search(p.name))
-        and (_EMBEDDED_IMAGE_NAME.match(p.name) or _FALLBACK_IMAGE_NAME.match(p.name))
+        and (
+            _EMBEDDED_IMAGE_NAME.match(p.name)
+            or _VECTOR_FIGURE_NAME.match(p.name)
+            or _FALLBACK_IMAGE_NAME.match(p.name)
+        )
     ]
     image_paths.sort(key=_img_sort_key)
 
@@ -376,7 +462,7 @@ def write_contact_sheets(
         for i in range(0, len(image_paths), max_per_sheet)
     ]
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    make_output_directory(out_path.parent)
     generated_paths: list[Path] = []
 
     for idx, chunk in enumerate(chunks, 1):
@@ -440,7 +526,8 @@ def write_contact_sheets(
             text_y = cell_y0 + cell_padding + thumb + 4
             draw.text((text_x, text_y), label, fill=(0, 0, 0), font=font)
 
-        sheet.save(sheet_path)
+        with publish_output(sheet_path) as temporary:
+            sheet.save(temporary)
         generated_paths.append(sheet_path)
 
     return generated_paths
@@ -465,12 +552,12 @@ def render_page_images(
         list[Path]: List of file paths to the rendered PNG images.
 
     Raises:
-        RuntimeError: If PyMuPDF (fitz) is not installed.
-        ValueError: If ``dpi`` is non-positive, or pages contains invalid numbers,
+        RuntimeError: If PyMuPDF (fitz) is not installed or the PDF is
+            password-protected.
+        ValueError: If ``dpi`` is not a positive ``int``, or pages contains invalid numbers,
             malformed ranges, or out-of-bounds page numbers.
     """
-    if dpi <= 0:
-        raise ValueError("dpi must be a positive integer")
+    require_positive_int_dpi(dpi, "dpi")
 
     try:
         import pymupdf as fitz  # pymupdf is canonical; fitz is the deprecated alias
@@ -480,25 +567,32 @@ def render_page_images(
             "`pip install -e .`."
         ) from exc
 
-    from pdftomd.metadata import get_pdf_metadata, selected_page_numbers
+    from pdftomd.metadata import (
+        get_pdf_metadata,
+        require_unlocked_pdf,
+        selected_page_numbers,
+    )
 
     metadata = get_pdf_metadata(pdf_path, assess=False)
+    require_unlocked_pdf(pdf_path, metadata)
     page_numbers = selected_page_numbers(metadata["page_count"], pages)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    rendered_paths: list[Path] = []
+    with discard_new_artefacts_on_error(images_output=output_dir):
+        make_output_directory(output_dir)
+        rendered_paths: list[Path] = []
 
-    scale = dpi / 72.0
-    matrix = fitz.Matrix(scale, scale)
+        scale = dpi / 72.0
+        matrix = fitz.Matrix(scale, scale)
 
-    with fitz.open(str(pdf_path)) as doc:
-        for page_number in page_numbers:
-            page = doc[page_number - 1]
-            pix = page.get_pixmap(matrix=matrix, alpha=False)
-            img_path = output_dir / source_qualified_name(
-                pdf_path, f"page_{page_number:03}.png"
-            )
-            pix.save(str(img_path))
-            rendered_paths.append(img_path)
+        with fitz.open(str(pdf_path)) as doc:
+            for page_number in page_numbers:
+                page = doc[page_number - 1]
+                pix = page.get_pixmap(matrix=matrix, alpha=False)
+                img_path = output_dir / source_qualified_name(
+                    pdf_path, f"page_{page_number:03}.png"
+                )
+                with publish_output(img_path) as temporary:
+                    pix.save(str(temporary))
+                rendered_paths.append(img_path)
 
     return rendered_paths
 
@@ -507,6 +601,7 @@ __all__ = [
     "format_image_path",
     "write_ocr_page_visual_fallback",
     "persist_page_image",
+    "persist_vector_figure",
     "extract_page_images",
     "list_page_images",
     "write_contact_sheets",

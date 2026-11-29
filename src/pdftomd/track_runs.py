@@ -66,6 +66,17 @@ _WRAP_STACK: Final = 1.5
 _HEADER_CELL_CHARS: Final = 30
 # Slack past the last track for lines of another page column (L1063, L1261).
 _RIGHT_EDGE_SLACK_PT: Final = max(_TRACK_TOLERANCE_PT, 8.0)
+# pdf-inspector (pinned ``ef52f77``) ``find_column_index``
+# (``crates/pdf-inspector/src/tables/grid.rs`` L312-L336): the nearest column
+# within half the narrowest column gap, clamped to these bounds.
+_NEAREST_COLUMN_MIN_PT: Final = 25.0
+_NEAREST_COLUMN_MAX_PT: Final = 50.0
+# ``find_first_table_row`` (``detect_heuristic.rs`` L2362-L2512): a row
+# filling this share of the columns starts the table; below the sparse share
+# it is skipped; a row looks ahead this many rows for a better header.
+_HEADER_FILL: Final = 0.4
+_SPARSE_FILL: Final = 0.3
+_HEADER_LOOKAHEAD: Final = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,6 +349,113 @@ def _recover(cells: Sequence[_Cell], tracks: Sequence[float]) -> list[_Cell] | N
     return found if len(found) == len(tracks) else None
 
 
+def nearest_column(x: float, columns: Sequence[float]) -> int | None:
+    """pdf-inspector ``find_column_index`` (grid.rs L312-L336).
+
+    The column whose x is nearest ``x``, when it is closer than half the
+    narrowest gap between adjacent columns, clamped to
+    ``[_NEAREST_COLUMN_MIN_PT, _NEAREST_COLUMN_MAX_PT]`` (the maximum for a
+    single column); else None.
+    """
+    if not columns:
+        return None
+    limit = _NEAREST_COLUMN_MAX_PT
+    if len(columns) >= 2:
+        gap = min(abs(b - a) for a, b in zip(columns, columns[1:], strict=False))
+        limit = min(max(gap / 2.0, _NEAREST_COLUMN_MIN_PT), _NEAREST_COLUMN_MAX_PT)
+    best = min(range(len(columns)), key=lambda i: abs(x - columns[i]))
+    return best if abs(x - columns[best]) < limit else None
+
+
+def _number(text: str) -> bool:
+    """pdf-inspector ``looks_like_number`` (detect_heuristic.rs L1799-L1809)."""
+    return (
+        bool(text)
+        and all(c.isascii() and (c.isdigit() or c in ".,-+") for c in text)
+        and any(c.isdigit() for c in text)
+    )
+
+
+def _form(text: str) -> bool:
+    """A form label cell (detect_heuristic.rs L2401-L2408, L2474-L2478)."""
+    return (text.endswith(":") and len(text) > 1) or (
+        ": " in text and not _number(text)
+    )
+
+
+def _column_texts(cells: Sequence[_Cell], columns: Sequence[float]) -> list[str]:
+    """Each column's joined cell text, cells placed by ``nearest_column``.
+
+    A cell is pdf-inspector's text item, placed by its left x; one with no
+    column is left out, as pdf-inspector's grid does (L1402-L1413).
+    """
+    texts = [""] * len(columns)
+    for cell in cells:
+        index = nearest_column(cell.start, columns)
+        if index is not None:
+            texts[index] = f"{texts[index]} {cell.text}".strip()
+    return texts
+
+
+def _starts_table(row: Sequence[str], below: Sequence[Sequence[str]]) -> bool:
+    """Whether ``find_first_table_row`` starts the table at ``row``.
+
+    detect_heuristic.rs L2393-L2495: a row with form labels is skipped; a
+    duplicated-label row without data is skipped when one of the next
+    ``_HEADER_LOOKAHEAD`` rows is dense or numeric; a row with two numeric
+    cells, or filling ``_HEADER_FILL`` of the columns, starts the table; one
+    filling less than ``_SPARSE_FILL`` is skipped; otherwise it starts the
+    table when the next row is dense or numeric and has no form label.
+    """
+    count = max(len(row), 1)
+    filled = [text for text in row if text]
+    fill = len(filled) / count
+    forms = sum(_form(text) for text in filled)
+    if forms and (forms * 2 >= len(filled) or fill < _SPARSE_FILL):
+        return False
+
+    def dense(texts: Sequence[str]) -> bool:
+        return (
+            sum(bool(t) for t in texts) / count >= _HEADER_FILL
+            or sum(_number(t) for t in texts) >= 2
+        )
+
+    data = sum(_number(text) for text in filled) >= 2
+    if (
+        len(filled) >= 2
+        and not data
+        and len(set(filled)) < len(filled)
+        and any(dense(texts) for texts in below[:_HEADER_LOOKAHEAD])
+    ):
+        return False
+    if data or fill >= _HEADER_FILL:
+        return True
+    if fill < _SPARSE_FILL or not below:
+        return False
+    return dense(below[0]) and not any(_form(t) for t in below[0])
+
+
+def _peer_header(
+    cells: Sequence[_Cell],
+    below: Sequence[_Line],
+    tracks: Sequence[tuple[float, float]],
+) -> bool:
+    """pdf-inspector's heuristic grid keeps ``cells`` as a header row.
+
+    The columns are the tracks' left x. Every cell must take a column
+    (``nearest_column``): a region holds all its words or none, where
+    pdf-inspector drops an unplaced item. The row must then start the table
+    by ``_starts_table``, looking ahead over the lines ``below`` it.
+    """
+    columns = [track[0] for track in tracks]
+    if any(nearest_column(cell.start, columns) is None for cell in cells):
+        return False
+    return _starts_table(
+        _column_texts(cells, columns),
+        [_column_texts(line.cells, columns) for line in below],
+    )
+
+
 def _absorb_header(
     lines: Sequence[_Line],
     start: int,
@@ -347,11 +465,14 @@ def _absorb_header(
     """The run's first row after header absorption (``absorb_header_lines``).
 
     Walks up from ``start`` to ``floor``, absorbing adjacent lines of two or
-    more cells, no more than the tracks, each aligned with some track. The
-    line directly above the body may first recover straddling cells, kept
-    when every recovered label has at most ``_HEADER_CELL_CHARS``
-    characters. liteparse's single-line interstitial skip is not ported
-    (plan, divergence ledger): a one-cell line ends absorption.
+    more cells, no more than the tracks, each aligned with some track, or
+    kept as a header row by pdf-inspector's heuristic grid (``_peer_header``,
+    which places cells by nearest column, so a header centred over
+    left-aligned columns joins). The line directly above the body may first
+    recover straddling cells, kept when every recovered label has at most
+    ``_HEADER_CELL_CHARS`` characters. liteparse's single-line interstitial
+    skip is not ported (plan, divergence ledger): a one-cell line ends
+    absorption.
     """
     row = start
     absorbed = False
@@ -368,7 +489,10 @@ def _absorb_header(
             len(cells) < 2
             or not _adjacent(lines[candidate], lines[row])
             or len(cells) > len(tracks)
-            or not all(any(_aligns(cell, track) for track in tracks) for cell in cells)
+            or not (
+                all(any(_aligns(cell, track) for track in tracks) for cell in cells)
+                or _peer_header(cells, lines[row : row + _HEADER_LOOKAHEAD], tracks)
+            )
         ):
             break
         absorbed = True
@@ -509,18 +633,21 @@ def header_absorbed(
     header: Sequence[Sequence[Word]],
     body: Sequence[Word],
     tracks: Sequence[tuple[float, float]],
+    after: Sequence[Sequence[Word]] = (),
 ) -> bool:
     """Whether liteparse's header walk absorbs every ``header`` row.
 
     ``header`` holds the baseline rows directly above a table body, top to
-    bottom, ``body`` the body's first row and ``tracks`` the body's column
-    ranges. The walk (``_absorb_header``, no interstitial skip: a region
-    holds all its words or none) starts at the body with the top header row
-    as its floor and must reach it.
+    bottom, ``body`` the body's first row, ``tracks`` the body's column
+    ranges and ``after`` the rows below the body, of which the walk's
+    lookahead reads the first ``_HEADER_LOOKAHEAD - 1`` as `table_runs` does.
+    The walk (``_absorb_header``, no interstitial skip: a region holds all
+    its words or none) starts at the body with the top header row as its
+    floor and must reach it.
     """
     if not header or not body or not tracks:
         return False
-    lines = [_line(row) for row in (*header, body)]
+    lines = [_line(row) for row in (*header, body, *after[: _HEADER_LOOKAHEAD - 1])]
     return _absorb_header(lines, len(header), tracks, 0) == 0
 
 
@@ -535,9 +662,10 @@ def header_start(
     index of the strong body row and ``tracks`` its column ranges. The walk
     is ``_absorb_header`` (no interstitial skip) with the first row as its
     floor; the rows above the returned index stay outside the table. Zero
-    means every row above the body is absorbed.
+    means every row above the body is absorbed. The lines include the
+    ``_HEADER_LOOKAHEAD`` rows from the body, as `table_runs` sees them.
     """
-    lines = [_line(row) for row in rows[: body + 1]]
+    lines = [_line(row) for row in rows[: body + _HEADER_LOOKAHEAD]]
     return _absorb_header(lines, body, tracks, 0)
 
 
@@ -563,4 +691,10 @@ def table_runs(rows: Sequence[Sequence[Word]]) -> list[TableRun]:
     return found
 
 
-__all__ = ["TableRun", "header_absorbed", "header_start", "table_runs"]
+__all__ = [
+    "TableRun",
+    "header_absorbed",
+    "header_start",
+    "nearest_column",
+    "table_runs",
+]

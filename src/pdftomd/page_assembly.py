@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from functools import reduce
+from itertools import count
 from typing import TYPE_CHECKING, Any
 
 from pdftomd.links import (
@@ -19,6 +20,7 @@ from pdftomd.markers import (
     TABLE_DETECTION_FAILED_WARNING,
     TYPE3_FONT_WARNING,
     UNMAPPED_GLYPH_WARNING,
+    neutralise_marker_lookalikes,
 )
 from pdftomd.page_model import (
     FlowAtomic,
@@ -39,6 +41,7 @@ from pdftomd.quality import (
 from pdftomd.reading_order import terminal_results
 from pdftomd.rendering import (
     persist_page_image,
+    persist_vector_figure,
     write_ocr_page_visual_fallback,
 )
 from pdftomd.stderr_warnings import emit_warning
@@ -58,7 +61,7 @@ from pdftomd.visual_lines import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Iterator, Sequence
     from pathlib import Path
 
     import pymupdf
@@ -70,6 +73,7 @@ if TYPE_CHECKING:
         ImageBlock,
         PageGeometry,
         TableGrid,
+        VectorFigureBlock,
         Word,
     )
     from pdftomd.paragraphs import ParagraphLine
@@ -90,6 +94,10 @@ class PageImageContext:
     output_file: Path | None = None
 
 
+class _ImageReference(str):
+    """An embedded image link emitted by the renderer, distinct from drawn text."""
+
+
 @dataclass(slots=True)
 class _TextAdapter:
     words: dict[int, Word]
@@ -107,13 +115,28 @@ class _TextAdapter:
 def _image_for_result(
     result: RegionResult, geometry: PageGeometry
 ) -> ImageBlock | None:
-    # Stage 3 assigns each figure the original image occurrence index, and
-    # ownership retains it. Equal boxes must not collapse placements.
+    # Stage 3 assigns each raster figure the original image occurrence index,
+    # and ownership retains it. Equal boxes must not collapse placements.
+    if "vector_figure" in result.region.evidence:
+        return None
     index = result.region.id
     if 0 <= index < len(geometry.images):
         image = geometry.images[index]
         if image.bbox == result.region.bbox:
             return image
+    return None
+
+
+def _vector_figure_for_result(
+    result: RegionResult, geometry: PageGeometry
+) -> VectorFigureBlock | None:
+    if "vector_figure" not in result.region.evidence:
+        return None
+    index = result.region.id - len(geometry.images)
+    if 0 <= index < len(geometry.vector_figures):
+        figure = geometry.vector_figures[index]
+        if figure.bbox == result.region.bbox:
+            return figure
     return None
 
 
@@ -219,6 +242,7 @@ def _render_flow_page(
     )
     plain = bool(reasons)
     image_info = _flow_image_info(geometry, image_context)
+    vector_indices = count()
     chunks: list[str] = []
     text_chunks: list[str] = []
     warnings: set[WarningKind] = set()
@@ -250,9 +274,11 @@ def _render_flow_page(
     ) -> None:
         if text.strip():
             chunks.append(
-                prefix + render_inline(inline).strip()
-                if inline is not None and prefix + inline.text == text
-                else text.strip()
+                neutralise_marker_lookalikes(
+                    prefix + render_inline(inline).strip()
+                    if inline is not None and prefix + inline.text == text
+                    else text.strip()
+                )
             )
             text_chunks.append(text.strip())
             emitted.update(members)
@@ -316,6 +342,7 @@ def _render_flow_page(
                     adapter,
                     image_context,
                     image_info,
+                    vector_indices,
                     leaf_no,
                     position,
                     headings,
@@ -461,6 +488,7 @@ def _render_flow_page(
                 adapter,
                 image_context,
                 image_info,
+                vector_indices,
                 -1,
                 -1,
                 None,
@@ -618,6 +646,11 @@ def _finish_flow_page(
         has_meaningful_text=has_meaningful_text(substantive),
         has_readable_words=has_readable_words(substantive),
         provenance="embedded",
+        _image_references=(
+            tuple(str(chunk) for chunk in chunks if isinstance(chunk, _ImageReference))
+            if image_context is not None
+            else ()
+        ),
     )
 
 
@@ -663,17 +696,31 @@ def _staged_lines(
 
 def _flow_image_info(
     geometry: PageGeometry, image_context: PageImageContext | None
-) -> list[dict[str, Any]]:
-    if image_context is None or not geometry.images:
-        return []
-    try:
-        return list(image_context.page.get_image_info(xrefs=True))
-    except Exception as exc:
-        emit_warning(
-            logger,
-            f"Warning: image metadata failed on page {geometry.page_number}: {exc}",
-        )
-        return []
+) -> Callable[[], list[dict[str, Any]]]:
+    """Return a per-page memo of ``page.get_image_info(xrefs=True)``.
+
+    The metadata is read on the first call, which only the image fallback makes
+    (raw image bytes missing or unwritable), and at most once per page. A failed
+    read warns once and is remembered as an empty list.
+    """
+    memo: list[list[dict[str, Any]]] = []
+
+    def _read() -> list[dict[str, Any]]:
+        if memo:
+            return memo[0]
+        info: list[dict[str, Any]] = []
+        if image_context is not None and geometry.images:
+            try:
+                info = list(image_context.page.get_image_info(xrefs=True))
+            except Exception as exc:
+                emit_warning(
+                    logger,
+                    f"Warning: image metadata failed on page {geometry.page_number}: {exc}",
+                )
+        memo.append(info)
+        return info
+
+    return _read
 
 
 def _render_flow_atomic(
@@ -682,7 +729,8 @@ def _render_flow_atomic(
     geometry: PageGeometry,
     adapter: _TextAdapter,
     image_context: PageImageContext | None,
-    image_info: list[dict[str, Any]],
+    image_info: Callable[[], list[dict[str, Any]]],
+    vector_indices: Iterator[int],
     leaf_no: int,
     position: int,
     headings: FlowHeadings | None,
@@ -695,8 +743,10 @@ def _render_flow_atomic(
         return
     result = leaves[occurrence]
     if result.interpretation == "image":
+        if image_context is None:
+            return
         image = _image_for_result(result, geometry)
-        if image_context is not None and image is not None:
+        if image is not None:
             try:
                 reference = persist_page_image(
                     image_context.document,
@@ -712,11 +762,34 @@ def _render_flow_atomic(
                     pdf_path=image_context.pdf_path,
                 )
                 if reference:
-                    chunks.append(reference)
+                    chunks.append(_ImageReference(reference))
             except Exception as exc:
                 emit_warning(
                     logger,
                     f"Warning: image extraction failed on page {geometry.page_number}: {exc}",
+                )
+            return
+        vector_figure = _vector_figure_for_result(result, geometry)
+        if vector_figure is not None:
+            # Consume the identity before rendering, so a failed write cannot
+            # renumber later figures or make a retry overwrite a different one.
+            vector_index = next(vector_indices)
+            try:
+                reference = persist_vector_figure(
+                    image_context.page,
+                    geometry.page_number,
+                    vector_index,
+                    vector_figure.bbox,
+                    image_context.images_output,
+                    output_file=image_context.output_file,
+                    pdf_path=image_context.pdf_path,
+                )
+                if reference:
+                    chunks.append(_ImageReference(reference))
+            except Exception as exc:
+                emit_warning(
+                    logger,
+                    f"Warning: vector figure extraction failed on page {geometry.page_number}: {exc}",
                 )
         return
     if result.interpretation == "table" and result.table is not None:
@@ -738,10 +811,12 @@ def _render_flow_atomic(
         )
         if visible:
             chunks.append(
-                "\n".join(
-                    prefix + render_inline(value)
-                    for value, prefix in zip(values, prefixes, strict=True)
-                    if value.text
+                neutralise_marker_lookalikes(
+                    "\n".join(
+                        prefix + render_inline(value)
+                        for value, prefix in zip(values, prefixes, strict=True)
+                        if value.text
+                    )
                 )
             )
             text_chunks.append(visible)
@@ -771,9 +846,11 @@ def _render_flow_atomic(
                     prefixes.clear()
                     unit = caption_anchors[row_no]
                     chunks.append(
-                        render_inline(unit.inline)
-                        if unit.inline.text == unit.text
-                        else unit.text
+                        neutralise_marker_lookalikes(
+                            render_inline(unit.inline)
+                            if unit.inline.text == unit.text
+                            else unit.text
+                        )
                     )
                     text_chunks.append(unit.text)
                 elif row_no not in caption_rows and inline.text:

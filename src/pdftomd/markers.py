@@ -20,8 +20,8 @@ UNMAPPED_GLYPH_WARNING = (
 
 OCR_TIMEOUT_WARNING = (
     "<!-- extraction-warning: OCR timed out or failed on page {page_number}; "
-    "output below is embedded text only — retry with --workers 1 or re-run "
-    "when the machine is idle -->"
+    "embedded text retained (none if the page has no text layer) — retry with "
+    "--workers 1 or re-run when the machine is idle -->"
 )
 
 OCR_PAGE_RENDER_FAILED_WARNING = (
@@ -68,6 +68,65 @@ LOW_CONFIDENCE_MARKER_WITHOUT_IMAGE_TEMPLATE = (
 )
 
 
+# Generated markers are whole lines that start in column 0. Page text that
+# looks like them is neutralised at its source, so a marker is only ever read
+# from the start of a line, never from the middle of prose.
+_LINE_START = r"(?:\A|(?<=[\r\n]))"
+_MARKER_COMMENT_RE = re.compile(_LINE_START + r"<!--[^\r\n]*?-->")
+_LINE_END = r"(?![^\r\n])"
+_LOOKALIKE = (
+    r"(?=<!--[ \t]*(?:Page\b|extraction)"
+    + rf"|(?:-[ \t]*){{3,}}{_LINE_END}"
+    + rf"|(?:\*[ \t]*){{3,}}{_LINE_END}"
+    + rf"|(?:_[ \t]*){{3,}}{_LINE_END})"
+)
+# GFM container prefixes that can hold a thematic break or an HTML comment:
+# block quote ``>``, bullet ``-``/``+``/``*`` and ordered ``1.``/``1)`` markers
+# followed by whitespace, in any nesting.
+_CONTAINER_PREFIX = r"(?:[ \t]*(?:>|[-+*](?=[ \t])|\d{1,9}[.)](?=[ \t])))+"
+_LOOKALIKE_RE = re.compile(
+    _LINE_START
+    + r"(?P<indent>[ \t]*"
+    + _LOOKALIKE
+    + rf"|{_CONTAINER_PREFIX}[ \t]*{_LOOKALIKE})"
+    + r"(?P<first>.)"
+)
+
+
+def neutralise_marker_lookalikes(text: str) -> str:
+    """Escape page-text lines that would read as generated page markup.
+
+    A line that is a thematic break (``---``, ``***``, ``___``, spaced or not)
+    or starts a ``<!-- Page``/``<!-- extraction`` comment gets a backslash
+    before its first character, which renders as the same visible text. The
+    same text after block quote, bullet or ordered-list prefixes gets the
+    backslash after the prefix. Marker-shaped text inside a line is left alone.
+
+    Args:
+        text: Page text assembled from source characters, before any generated
+            marker is added.
+
+    Returns:
+        str: ``text`` with a leading backslash on each lookalike line.
+    """
+    return _LOOKALIKE_RE.sub(
+        lambda match: match.group("indent") + "\\" + match.group("first"), text
+    )
+
+
+def has_marker_line(text: str, prefix: str) -> bool:
+    """Return whether a generated marker line starts with ``prefix``.
+
+    Args:
+        text: Extracted page text or Markdown content to inspect.
+        prefix: Leading characters of the marker comment.
+
+    Returns:
+        bool: True if some line starts, in column 0, with ``prefix``.
+    """
+    return re.search(_LINE_START + re.escape(prefix), text) is not None
+
+
 def has_type3_font_warning(text: str) -> bool:
     """Return whether embedded text was marked unsafe for a missing Type3 map.
 
@@ -77,13 +136,13 @@ def has_type3_font_warning(text: str) -> bool:
     Returns:
         bool: True if the Type 3 font warning marker is present, False otherwise.
     """
-    return TYPE3_FONT_WARNING in text
+    return has_marker_line(text, TYPE3_FONT_WARNING)
 
 
 def has_unmapped_glyph_warning(text: str) -> bool:
     """Return whether page text carries the unmapped-glyph warning marker.
 
-    Matches the complete extraction-warning comment envelope rather than loose
+    Matches a generated extraction-warning comment line rather than loose
     substrings to avoid false positives on body text discussing unmapped glyphs.
 
     Args:
@@ -92,8 +151,10 @@ def has_unmapped_glyph_warning(text: str) -> bool:
     Returns:
         bool: True if the unmapped-glyph warning marker is present, False otherwise.
     """
-    return (
-        "<!-- extraction-warning: " in text and "block(s) with unmapped glyphs" in text
+    return any(
+        comment.startswith("<!-- extraction-warning: ")
+        and "block(s) with unmapped glyphs" in comment
+        for comment in _MARKER_COMMENT_RE.findall(text)
     )
 
 
@@ -120,7 +181,6 @@ _WARNING_TYPE_MARKERS: tuple[tuple[str, str], ...] = (
     ),
     ("table_detection_failed", "extraction-warning: table detection failed on page "),
 )
-_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 
 
 def summarize_page_warnings(
@@ -129,8 +189,10 @@ def summarize_page_warnings(
     """Map per-page extraction markers to warned pages and per-type counts.
 
     A marker counts only when its prefix appears inside a complete
-    ``<!-- ... -->`` comment, never as a loose substring of body prose.
-    This keeps a page that merely quotes warning text (for example a
+    ``<!-- ... -->`` comment that starts its own line, never as a loose
+    substring of body prose. Page text that spells such a line is escaped
+    when the page is assembled, so only generated markers start one. This
+    keeps a page that merely quotes warning text (for example a
     document discussing extraction warnings) from inflating the summary.
 
     Args:
@@ -145,7 +207,7 @@ def summarize_page_warnings(
     warned: list[int] = []
     counts: dict[str, int] = {}
     for page_number, text in pages:
-        comments = _COMMENT_RE.findall(text)
+        comments = _MARKER_COMMENT_RE.findall(text)
         hits = sorted(
             {
                 key
@@ -237,7 +299,9 @@ __all__ = [
     "_extraction_summary_body",
     "strip_extraction_summary",
     "format_extraction_summary",
+    "has_marker_line",
     "has_type3_font_warning",
     "has_unmapped_glyph_warning",
+    "neutralise_marker_lookalikes",
     "summarize_page_warnings",
 ]

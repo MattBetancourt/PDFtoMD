@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections import Counter
 
 TABULAR_HEADER_PATTERN = re.compile(
     r"\b("
@@ -23,6 +24,13 @@ NUMERIC_RANGE_ROW_PATTERN = re.compile(
 )
 
 _MARKDOWN_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_CID_RE = re.compile(r"\(cid:\d+\)")
+_IMAGE_TAG_RE = re.compile(r"!\[.*?\]\(.*?\)")
+_LEADER_RE = re.compile(r"[\.·•_–—\-]{2,}")
+_BORDER_RUN_RE = re.compile(
+    r"[\-+=\|#*_~│├┼┤┌┐└┘┬┴─═║╔╗╚╝╠╣╦╩╬\u2500-\u257f\u2580-\u259f]{2,}"
+)
+_BORDER_CHAR_RE = re.compile(r"[\-+=\|│├┼┤┌┐└┘┬┴─═║╔╗╚╝╠╣╦╩╬\u2500-\u257f]")
 
 
 def is_tabular_page(
@@ -130,7 +138,7 @@ def is_text_corrupted(text: str) -> bool:
         return False
 
     # 1. Detect CID sequences (e.g. '(cid:123)' count >= 3)
-    if len(re.findall(r"\(cid:\d+\)", text)) >= 3:
+    if len(_CID_RE.findall(text)) >= 3:
         return True
 
     total_len = len(text)
@@ -140,8 +148,9 @@ def is_text_corrupted(text: str) -> bool:
         return True
 
     # 3. Non-standard Unicode (PUA, surrogate, unassigned, control chars > 15 or > 3%)
+    # Each distinct character is classified once and weighted by its count.
     non_std_count = 0
-    for c in text:
+    for c, count in Counter(text).items():
         if c in ("\n", "\r", "\t"):
             continue
         cp = ord(c)
@@ -151,48 +160,50 @@ def is_text_corrupted(text: str) -> bool:
             or (0xF0000 <= cp <= 0x10FFFD)
             or cat in ("Co", "Cs", "Cn", "Cc")
         ):
-            non_std_count += 1
+            non_std_count += count
 
     if non_std_count > 15 or (non_std_count / total_len > 0.03):
         return True
 
     # 4. Low alphanumeric/math symbol ratio on collapsed text (< 35% when length >= 40)
-    # Strip markdown image tags first
-    collapsed = re.sub(r"!\[.*?\]\(.*?\)", "", text)
+    # Strip markdown image tags first (the pattern needs a literal "![")
+    collapsed = _IMAGE_TAG_RE.sub("", text) if "![" in text else text
     # Strip repeated dot leaders, middle dots, bullets, and dashes
-    collapsed = re.sub(r"[\.·•_–—\-]{2,}", " ", collapsed)
+    collapsed = _LEADER_RE.sub(" ", collapsed)
     # Strip common ASCII / Unicode table border & box drawing characters before checking ratio
-    collapsed = re.sub(
-        r"[\-+=\|#*_~│├┼┤┌┐└┘┬┴─═║╔╗╚╝╠╣╦╩╬\u2500-\u257f\u2580-\u259f]{2,}",
-        "",
-        collapsed,
-    )
-    collapsed = re.sub(r"[\-+=\|│├┼┤┌┐└┘┬┴─═║╔╗╚╝╠╣╦╩╬\u2500-\u257f]", " ", collapsed)
-    non_ws = "".join(c for c in collapsed if not c.isspace())
-    if len(non_ws) >= 40:
-
-        def _is_math_or_greek(c: str) -> bool:
-            cp = ord(c)
-            return bool(
-                (0x0370 <= cp <= 0x03FF)  # Greek and Coptic
-                or (0x2190 <= cp <= 0x22FF)  # Arrows & Math Operators
-                or (0x2A00 <= cp <= 0x2AFF)  # Supplemental Math Operators
-                or (0x2070 <= cp <= 0x209F)  # Superscripts and Subscripts
-                or (0x2100 <= cp <= 0x214F)  # Letterlike Symbols
-                or (0x1D400 <= cp <= 0x1D7FF)  # Mathematical Alphanumeric Symbols
-                or cp in (0x00B2, 0x00B3, 0x00B9, 0x00D7, 0x00F7, 0x00B1)
-            )
-
-        def _is_valid_char(c: str) -> bool:
-            if c.isalnum() or _is_math_or_greek(c):
-                return True
-            return c in ".,-\"'"
-
-        valid_count = sum(_is_valid_char(c) for c in non_ws)
-        if (valid_count / len(non_ws)) < 0.35:
-            return True
+    collapsed = _BORDER_RUN_RE.sub("", collapsed)
+    collapsed = _BORDER_CHAR_RE.sub(" ", collapsed)
+    non_ws_count = 0
+    valid_count = 0
+    for c, count in Counter(collapsed).items():
+        if c.isspace():
+            continue
+        non_ws_count += count
+        if _is_valid_char(c):
+            valid_count += count
+    if non_ws_count >= 40 and (valid_count / non_ws_count) < 0.35:
+        return True
 
     return False
+
+
+def _is_math_or_greek(c: str) -> bool:
+    cp = ord(c)
+    return bool(
+        (0x0370 <= cp <= 0x03FF)  # Greek and Coptic
+        or (0x2190 <= cp <= 0x22FF)  # Arrows & Math Operators
+        or (0x2A00 <= cp <= 0x2AFF)  # Supplemental Math Operators
+        or (0x2070 <= cp <= 0x209F)  # Superscripts and Subscripts
+        or (0x2100 <= cp <= 0x214F)  # Letterlike Symbols
+        or (0x1D400 <= cp <= 0x1D7FF)  # Mathematical Alphanumeric Symbols
+        or cp in (0x00B2, 0x00B3, 0x00B9, 0x00D7, 0x00F7, 0x00B1)
+    )
+
+
+def _is_valid_char(c: str) -> bool:
+    if c.isalnum() or _is_math_or_greek(c):
+        return True
+    return c in ".,-\"'"
 
 
 def has_meaningful_text(text: str) -> bool:

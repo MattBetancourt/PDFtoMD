@@ -47,6 +47,18 @@ def _is_title_cased(words: list[str]) -> bool:
     return 2 * capitalised > len(content) if content else True
 
 
+def _is_lowercase_fragment(stripped: str, words: list[str]) -> bool:
+    """Port pdf-inspector's lowercase clause of ``is_heading_fragment``.
+
+    A lowercase-initial line of two words or fewer is a mid-sentence
+    fragment, whatever its punctuation (analysis.rs L286-L302 at
+    ``ef52f77``; applied to the size path at convert.rs L1135).
+    """
+    if len(words) > 2:
+        return False
+    return next((c for c in stripped if c.isalpha()), "A").islower()
+
+
 def _is_punctuated_label(stripped: str, words: list[str]) -> bool:
     """Return True for a short capitalised heading ending in '.' or ':'.
 
@@ -70,7 +82,12 @@ def is_diagram_caption(text: str) -> bool:
     return text.strip().startswith("Diagram ")
 
 
-def is_vetoed_heading(text: str, *, typography_gated: bool = False) -> bool:
+def is_vetoed_heading(
+    text: str,
+    *,
+    typography_gated: bool = False,
+    size_promoted: bool = False,
+) -> bool:
     """Apply the veto and exclusion battery to candidate headings (Stage 4).
 
     Strictly vetoes a candidate heading line and forces it to prose if:
@@ -86,12 +103,23 @@ def is_vetoed_heading(text: str, *, typography_gated: bool = False) -> bool:
     the punctuation veto always applies to bare text. Callers set
     ``typography_gated`` only where a heading still requires a tier match
     and the body-tier gate; short capitalised '.'/':' headings are then
-    exempt (see ``_is_punctuated_label``).
+    exempt (see ``_is_punctuated_label``). Callers set ``size_promoted``
+    when the line already holds a heading size tier (at least 1.2 x body):
+    pdf-inspector's size path (convert.rs L1126-L1137, analysis.rs
+    ``detect_header_level`` L766-L815) has no terminal-punctuation veto, so
+    a terminal '.' or ':' no longer vetoes it. Its ``is_heading_fragment``
+    (analysis.rs L286-L302, applied at convert.rs L1135) still rejects a
+    lowercase-initial line of two words or fewer, whatever its punctuation.
+    Every other veto (math, length, caption, list, table, TOC) and the ';'
+    veto still apply.
 
     Args:
         text: Candidate heading text string.
         typography_gated: True when the caller emits a heading only after
             typographic evidence (heading tier and body-tier gate) passes.
+        size_promoted: True when the line holds a size-promoted heading
+            tier; skips the terminal '.' / ':' veto and adds the peer's
+            lowercase-fragment rejection.
 
     Returns:
         bool: True if line is vetoed (forced to prose); False otherwise.
@@ -100,7 +128,7 @@ def is_vetoed_heading(text: str, *, typography_gated: bool = False) -> bool:
     if not stripped:
         return True
 
-    if _MATH_FRAGMENT_PATTERN.search(stripped):
+    if is_structural_line(stripped):
         return True
 
     # 1. Length veto: > 15 words or > 120 characters
@@ -114,34 +142,57 @@ def is_vetoed_heading(text: str, *, typography_gated: bool = False) -> bool:
     # caption, list, TOC) still apply — e.g. bare '1.' stays vetoed
     # via the list pattern below. Typography-gated callers also exempt
     # short capitalised '.'/':' headings.
+    if size_promoted and _is_lowercase_fragment(stripped, words):
+        return True
     if stripped.endswith((".", ":", ";")):
         if not (
-            _SECTION_START_RE.match(stripped)
+            (size_promoted and stripped.endswith((".", ":")))
+            or _SECTION_START_RE.match(stripped)
             or _is_all_caps_title(stripped)
             or (typography_gated and _is_punctuated_label(stripped, words))
         ):
             return True
 
-    # 3. Figure / Table captions veto: regex ^(Figure|Fig\.|Table)\s+\d+
+    return False
+
+
+def is_structural_line(text: str) -> bool:
+    """Whether text reads as structure rather than a heading, whatever its typography.
+
+    These are the structural vetoes of ``is_vetoed_heading``: math, a
+    Figure/Table/Diagram caption, a list item or bullet, a table row or code
+    fence, and a Table of Contents entry. Unlike the length, terminal
+    punctuation and lowercase-fragment vetoes, none depends on whether the
+    line stands alone, so they also hold for a line that would continue a
+    heading.
+
+    Args:
+        text: Candidate line text.
+
+    Returns:
+        bool: True if the line is structural; False otherwise.
+    """
+    stripped = text.strip()
+    if _MATH_FRAGMENT_PATTERN.search(stripped):
+        return True
+
+    # Figure / Table captions veto: regex ^(Figure|Fig\.|Table)\s+\d+
     # pdf-inspector classify.rs L8-L29: Diagram is an unconditional prefix.
     if _CAPTION_PATTERN.match(stripped) or is_diagram_caption(stripped):
         return True
 
-    # 4. List items or bullet points ('•', '-', '*', '1.')
+    # List items or bullet points ('•', '-', '*', '1.')
     if _LIST_ITEM_PATTERN.match(stripped):
         return True
 
-    # 5. Table rows or code blocks
+    # Table rows or code blocks
     if stripped.startswith("|") or stripped.count("|") >= 2:
         return True
     if stripped.startswith("```") or stripped.endswith("```"):
         return True
 
-    # 6. Table of Contents entries (dot leaders or trailing page number folios)
-    if _TOC_PATTERN.search(stripped):
-        return True
-
-    return False
+    # Table of Contents entries (dot leaders or trailing page number folios)
+    return bool(_TOC_PATTERN.search(stripped))
 
 
-__all__ = ["is_diagram_caption", "is_vetoed_heading"]
+__all__ = ["is_diagram_caption", "is_structural_line", "is_vetoed_heading"]

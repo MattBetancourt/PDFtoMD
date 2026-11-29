@@ -14,6 +14,7 @@ from pdftomd.column_stage import (
 )
 from pdftomd.geometry import bbox_union
 from pdftomd.layout_cuts import GUTTER_EM
+from pdftomd.open_edge_header import join_open_edge_headers
 from pdftomd.ownership import assign_owners
 from pdftomd.page_geometry import read_page_geometry
 from pdftomd.page_model import (
@@ -48,6 +49,23 @@ def _fallback(text: PageText, geometry: PageGeometry) -> tuple[RegionResult, ...
         )
         for i, image in enumerate(geometry.images)
     ]
+    vector_offset = len(results)
+    results.extend(
+        RegionResult(
+            Region(
+                vector_offset + i,
+                "figure",
+                figure.bbox,
+                ("vector_figure",),
+            ),
+            "image",
+            None,
+            (),
+            (),
+            None,
+        )
+        for i, figure in enumerate(geometry.vector_figures)
+    )
     lines = {line.id: line for line in text.lines}
     blocks: dict[int, dict[int, list[Word]]] = {}
     for word in text.words:
@@ -164,7 +182,7 @@ def _assemble_regions(
                     geometry,
                 )
             collected.append(cache[key])
-    return tuple(collected)
+    return join_open_edge_headers(collected, text, geometry)
 
 
 def _flow_word_orders(analysis: PageAnalysis) -> dict[frozenset[int], tuple[int, ...]]:
@@ -202,13 +220,20 @@ def preserves_untouched_order(previous: PageAnalysis, current: PageAnalysis) -> 
     return all(old[owned] == new[owned] for owned in old.keys() & new.keys())
 
 
-def analyze_page(page: pymupdf.Page, document: pymupdf.Document) -> PageAnalysis:
+def analyze_page(
+    page: pymupdf.Page,
+    document: pymupdf.Document,
+    *,
+    collect_vector_figures: bool = False,
+) -> PageAnalysis:
     """Analyze one page without formatting or writes.
 
     Intake and ownership errors propagate to the caller. Unexpected typing or
     interpretation failures discard every page table and retain source words.
     """
-    geometry = read_page_geometry(page, document)
+    geometry = read_page_geometry(
+        page, document, collect_vector_figures=collect_vector_figures
+    )
     text = build_text(geometry)
     try:
         typed = type_regions(text, geometry)

@@ -16,6 +16,59 @@ _TEX_BOLD_FONT_RE = re.compile(
 )
 
 
+def axis_size(trace_size: float | None, dict_size: float) -> float:
+    """Return a span's larger text-matrix axis size.
+
+    pdf-inspector sizes text as ``|Tf|`` times the longer text-matrix row.
+    MuPDF's ``dict`` size is ``sqrt|det|`` and ``get_texttrace`` reports
+    ``|Tf|`` times the first row, so ``max(trace, dict**2 / trace)`` equals
+    the peer size when the matrix basis is orthogonal. Shear and ``Tz`` above
+    100 are bounded departures. A missing or unusable trace size, or a
+    non-positive dict size, returns ``dict_size``.
+    """
+    if trace_size is None or not (trace_size > 0.0 and dict_size > 0.0):
+        return dict_size
+    return max(trace_size, dict_size * dict_size / trace_size)
+
+
+def _origin_key(origin: Any) -> tuple[int, int]:
+    return (round(float(origin[0]) * 10.0), round(float(origin[1]) * 10.0))
+
+
+def read_texttrace_sizes(page: Any) -> dict[tuple[int, int], float]:
+    """Read ``get_texttrace`` sizes keyed by each character's origin to 0.1.
+
+    One read per page. Any failure, or an unavailable ``get_texttrace``,
+    yields an empty mapping so callers fall back to the ``dict`` size. An
+    origin shared by trace spans of different sizes (overprinted text) is
+    ambiguous and is left out, so its spans fall back to the ``dict`` size.
+    """
+    sizes: dict[tuple[int, int], float] = {}
+    ambiguous: set[tuple[int, int]] = set()
+    try:
+        for trace_span in page.get_texttrace():
+            size = float(trace_span["size"])
+            for char in trace_span["chars"]:
+                key = _origin_key(char[2])
+                if key in ambiguous:
+                    continue
+                if sizes.setdefault(key, size) != size:
+                    del sizes[key]
+                    ambiguous.add(key)
+    except Exception:  # noqa: BLE001 - texttrace is advisory; contain any backend failure
+        return {}
+    return sizes
+
+
+def span_axis_size(
+    trace_sizes: dict[tuple[int, int], float],
+    origin: Any,
+    dict_size: float,
+) -> float:
+    """Return :func:`axis_size` for a span whose first character sits at ``origin``."""
+    return axis_size(trace_sizes.get(_origin_key(origin)), dict_size)
+
+
 def normalize_font_name(font: str) -> str:
     """Return canonical normalized font name (lowercase, no leading slash or subset prefix).
 
@@ -37,30 +90,6 @@ def is_tex_bold_font(font_name: str) -> bool:
     """Return True if a font name marks TeX bold (cmbx10, msbm10, eufb10, ...)."""
     stem = normalize_font_name(font_name)
     return bool(_TEX_BOLD_FONT_RE.match(stem))
-
-
-def is_font_in_to_unicode_set(
-    font: str, fonts_with_to_unicode: set[str] | None
-) -> bool:
-    """Return whether a font name is present in a set of fonts with /ToUnicode.
-
-    Handles case-insensitivity, leading slashes, and subset prefixes (e.g. 'BAAAAA+CMMI10').
-
-    Args:
-        font: Font name string from span or PDF font descriptor.
-        fonts_with_to_unicode: Set of font name strings known to have valid /ToUnicode CMaps.
-
-    Returns:
-        bool: True if the font matches an entry in fonts_with_to_unicode; False otherwise.
-    """
-    if not font or not fonts_with_to_unicode:
-        return False
-    norm = normalize_font_name(font)
-    if not norm:
-        return False
-    if font in fonts_with_to_unicode or norm in fonts_with_to_unicode:
-        return True
-    return any(normalize_font_name(ufont) == norm for ufont in fonts_with_to_unicode)
 
 
 def font_has_to_unicode(document: Any, xref: int) -> bool:
@@ -131,72 +160,13 @@ def page_uses_unsafe_type3_fonts(page: Any, document: Any) -> bool:
     )
 
 
-def get_fonts_with_to_unicode(page: Any, document: Any) -> set[str]:
-    """Determine which fonts on a page have a valid /ToUnicode CMap.
-
-    Inspects embedded fonts referenced on a page and queries their object xrefs
-    for non-null /ToUnicode dictionaries or streams.
-
-    Args:
-        page: PyMuPDF Page or compatible object providing `get_fonts(full=True)`.
-        document: PyMuPDF Document or compatible object providing `xref_get_key`.
-
-    Returns:
-        set[str]: Set of font names (original, lowercased, and without subset prefixes)
-            that possess a valid ToUnicode mapping.
-    """
-    fonts_with_to_unicode: set[str] = set()
-    if page is None or document is None:
-        return fonts_with_to_unicode
-
-    try:
-        font_list = page.get_fonts(full=True)
-    except Exception:
-        return fonts_with_to_unicode
-
-    for font_info in font_list:
-        try:
-            if isinstance(font_info, dict):
-                xref = int(font_info.get("xref", 0))
-                has_to_u = font_info.get("has_to_unicode")
-                if has_to_u is None:
-                    has_to_u = font_has_to_unicode(document, xref)
-                if not has_to_u:
-                    continue
-                names = [font_info.get("name"), font_info.get("basefont")]
-            else:
-                xref = int(font_info[0])
-                if not font_has_to_unicode(document, xref):
-                    continue
-                names = [
-                    font_info[3] if len(font_info) > 3 else None,
-                    font_info[4] if len(font_info) > 4 else None,
-                ]
-
-            for name in names:
-                if not name:
-                    continue
-                name_str = str(name)
-                clean = name_str.lstrip("/")
-                norm = normalize_font_name(name_str)
-                fonts_with_to_unicode.update(
-                    {name_str, name_str.lower(), clean, clean.lower(), norm}
-                )
-                if "+" in clean:
-                    unprefixed = clean.split("+", 1)[1]
-                    fonts_with_to_unicode.add(unprefixed)
-        except (IndexError, TypeError, ValueError):
-            continue
-
-    return fonts_with_to_unicode
-
-
 __all__ = [
     "_TEX_BOLD_FONT_RE",
+    "axis_size",
+    "read_texttrace_sizes",
+    "span_axis_size",
     "is_tex_bold_font",
     "font_has_to_unicode",
-    "get_fonts_with_to_unicode",
-    "is_font_in_to_unicode_set",
     "normalize_font_name",
     "page_type3_font_diagnostics",
     "page_uses_unsafe_type3_fonts",

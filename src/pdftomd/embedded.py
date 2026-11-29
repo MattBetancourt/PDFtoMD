@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, cast
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from pdftomd.page_model import SequenceHeading, TableGrid
+    from pdftomd.page_model import SequenceHeading, SidebarHeading, TableGrid
 
 from pdftomd.concurrency import parallel_process_pages
 from pdftomd.fontstats import (
@@ -17,7 +17,11 @@ from pdftomd.fontstats import (
     extract_document_statistics,
 )
 from pdftomd.markers import EMBEDDED_EXTRACTION_FAILED_WARNING
-from pdftomd.metadata import format_pages, get_pdf_metadata
+from pdftomd.metadata import (
+    format_pages,
+    get_pdf_metadata,
+    require_unlocked_pdf,
+)
 from pdftomd.page_analysis import analyze_page
 from pdftomd.page_assembly import PageImageContext, render_page
 from pdftomd.page_model import DocumentFontStats
@@ -49,6 +53,8 @@ def process_embedded_chunk(
     tables: list[tuple[int, TableGrid]] | None = None,
     heading_sequences: frozenset[SequenceHeading] = frozenset(),
     caption_paragraph_threshold: float | None = None,
+    heading_base_size: float | None = None,
+    sidebar_headings: frozenset[SidebarHeading] = frozenset(),
 ) -> list[tuple[int, str]]:
     """Worker function to extract embedded text and images from a chunk of pages.
 
@@ -57,7 +63,8 @@ def process_embedded_chunk(
     statistics from the pre-pass feed the renderer; in fast mode a default
     stats object is used because the staged renderer skips heading
     classification, so the tiers are never read. ``heading_sequences`` are
-    the pre-pass's numbered heading sequences.
+    the pre-pass's numbered heading sequences and ``sidebar_headings`` its
+    displaced-sidebar labels.
 
     A page whose structured-text read or render raises propagates only a
     per-page ``embedded_extraction_failed`` marker; surviving pages are still
@@ -83,6 +90,8 @@ def process_embedded_chunk(
             tuple(tuple(tier) for tier in heading_tiers),
             heading_sequences,
             caption_paragraph_threshold,
+            0.0 if heading_base_size is None else heading_base_size,
+            sidebar_headings,
         )
 
     pages: list[PageResult] = []
@@ -90,9 +99,15 @@ def process_embedded_chunk(
     with doc:
         selected_pages = page_numbers or list(range(1, len(doc) + 1))
         for page_number in selected_pages:
+            page = None
+            analysis = None
+            image_context = None
+            page_tables: list[TableGrid] = []
             try:
                 page = doc[page_number - 1]
-                analysis = analyze_page(page, doc)
+                analysis = analyze_page(
+                    page, doc, collect_vector_figures=images_output is not None
+                )
                 image_context = (
                     PageImageContext(
                         document=doc,
@@ -104,7 +119,6 @@ def process_embedded_chunk(
                     if images_output is not None
                     else None
                 )
-                page_tables: list[TableGrid] = []
                 pages.append(
                     render_page(
                         analysis,
@@ -134,6 +148,8 @@ def process_embedded_chunk(
                         provenance="embedded",
                     )
                 )
+            finally:
+                del analysis, page, image_context, page_tables
     return pages  # type: ignore[return-value]
 
 
@@ -198,14 +214,18 @@ def document_font_stats(
 def _document_statistics(pdf_path: Path, page_numbers: list[int]) -> DocumentFontStats:
     """Return the selected pages' font statistics and heading sequences.
 
-    A failed pre-pass degrades to the default body font size with no tiers
-    and no sequences.
+    The pre-pass reads larger-axis sizes (one ``get_texttrace`` per page) for
+    the displaced-sidebar rule, only for a document whose trace-free stream
+    could yield a sidebar label (``may_have_sidebar_headings``). A failed pre-pass degrades to the default body
+    font size with no tiers and no sequences.
     """
     try:
         import pymupdf as fitz
 
         with fitz.open(str(pdf_path)) as d:
-            return extract_document_statistics(d, page_numbers)
+            return extract_document_statistics(
+                d, page_numbers, axis_sizes=True, gate_axis_sizes=True
+            )
     except Exception as exc:
         logger.warning(
             "Document font statistics calculation failed for %s; degrading to default body font size: %s",
@@ -228,6 +248,35 @@ def extract_embedded_pages(
 
     With ``collect_tables``, each returned page also carries the tables it
     rendered inline; read them with :func:`collected_tables`.
+
+    Raises:
+        RuntimeError: If the PDF is password-protected.
+    """
+    require_unlocked_pdf(pdf_path, get_pdf_metadata(pdf_path, assess=False))
+    return read_embedded_pages(
+        pdf_path,
+        page_numbers,
+        images_output,
+        output_file,
+        workers,
+        fast,
+        collect_tables,
+    )
+
+
+def read_embedded_pages(
+    pdf_path: Path,
+    page_numbers: list[int] | None = None,
+    images_output: Path | None = None,
+    output_file: Path | None = None,
+    workers: int | None = None,
+    fast: bool = False,
+    collect_tables: bool = False,
+) -> list[tuple[int, str]]:
+    """Extract embedded pages without the locked-PDF check.
+
+    For callers that already inspected the document's metadata and own the
+    locked-PDF outcome, such as the extraction pipeline.
     """
     if page_numbers is None:
         # Lightweight startup: page count only, no advisory assessment.
@@ -238,6 +287,8 @@ def extract_embedded_pages(
     base_size: float | None = None
     heading_sequences: frozenset[SequenceHeading] = frozenset()
     caption_paragraph_threshold: float | None = None
+    heading_base_size: float | None = None
+    sidebar_headings: frozenset[SidebarHeading] = frozenset()
     # Precompute document-wide font statistics once before dispatching chunks.
     if not fast:
         stats = _document_statistics(pdf_path, page_numbers)
@@ -245,6 +296,8 @@ def extract_embedded_pages(
         heading_tiers = [list(tier) for tier in stats.heading_tiers]
         heading_sequences = stats.heading_sequences
         caption_paragraph_threshold = stats.caption_paragraph_threshold
+        heading_base_size = stats.heading_base_size
+        sidebar_headings = stats.sidebar_headings
 
     return parallel_process_pages(
         _process_embedded_chunk_with_tables
@@ -259,6 +312,8 @@ def extract_embedded_pages(
         base_size=base_size,
         heading_sequences=heading_sequences,
         caption_paragraph_threshold=caption_paragraph_threshold,
+        heading_base_size=heading_base_size,
+        sidebar_headings=sidebar_headings,
         fast=fast,
     )
 
@@ -272,7 +327,11 @@ def extract_embedded_text(
     output_file: Path | None = None,
     workers: int | None = None,
 ) -> str:
-    """Extract embedded text from a PDF, formatting page markers and separators."""
+    """Extract embedded text from a PDF, formatting page markers and separators.
+
+    Raises:
+        RuntimeError: If the PDF is password-protected.
+    """
     extracted_pages = extract_embedded_pages(
         pdf_path,
         page_numbers=page_numbers,
@@ -290,4 +349,5 @@ __all__ = [
     "_process_embedded_chunk_with_tables",
     "extract_embedded_pages",
     "extract_embedded_text",
+    "read_embedded_pages",
 ]

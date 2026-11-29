@@ -22,7 +22,12 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Final
 
 from pdftomd.geometry import bbox_union
-from pdftomd.page_model import FlowAtomic
+from pdftomd.page_model import (
+    SEGMENT_KIND_LINE,
+    SEGMENT_KIND_RECT,
+    FlowAtomic,
+    PackedSegments,
+)
 from pdftomd.reading_order import terminal_results
 from pdftomd.visual_lines import (
     VisualBypass,
@@ -113,21 +118,67 @@ def _rules(analysis: PageAnalysis, visual: VisualLayout) -> list[BBox]:
             continue
         if width > _MAX_THICKNESS_PT:
             continue
-        for segment in path.segments:
-            for left, top, right, bottom in _stroke_boxes(segment):
-                if bottom - top > _MAX_THICKNESS_PT:
-                    continue
-                if right - left < geometry.width * _MIN_WIDTH_FRACTION:
-                    continue
-                y = (top + bottom) / 2
-                if any(
-                    abs(y - line[3]) < _UNDERLINE_PROXIMITY_PT
-                    and left >= line[0] - _UNDERLINE_EDGE_PT
-                    and right <= line[2] + _UNDERLINE_EDGE_PT
-                    for line in lines
-                ):
-                    continue
-                rules.append((left, y, right, y + max(bottom - top, width)))
+        min_width = geometry.width * _MIN_WIDTH_FRACTION
+        segments = path.segments
+        if isinstance(segments, PackedSegments):
+            kinds, coords = segments.raw_buffers()
+            isfinite = math.isfinite
+            offset = 0
+            for code in kinds:
+                if code == SEGMENT_KIND_LINE or code == SEGMENT_KIND_RECT:
+                    left = coords[offset]
+                    top = coords[offset + 1]
+                    right = coords[offset + 2]
+                    bottom = coords[offset + 3]
+                    if (
+                        isfinite(left)
+                        and isfinite(top)
+                        and isfinite(right)
+                        and isfinite(bottom)
+                        and right >= left
+                        and bottom >= top
+                        and right - left >= min_width
+                    ):
+                        if code == SEGMENT_KIND_LINE:
+                            if bottom - top <= _MAX_THICKNESS_PT:
+                                y = (top + bottom) / 2
+                                if not any(
+                                    abs(y - line[3]) < _UNDERLINE_PROXIMITY_PT
+                                    and left >= line[0] - _UNDERLINE_EDGE_PT
+                                    and right <= line[2] + _UNDERLINE_EDGE_PT
+                                    for line in lines
+                                ):
+                                    rules.append(
+                                        (left, y, right, y + max(bottom - top, width))
+                                    )
+                        else:
+                            for edge_y in (top, bottom):
+                                if not any(
+                                    abs(edge_y - line[3]) < _UNDERLINE_PROXIMITY_PT
+                                    and left >= line[0] - _UNDERLINE_EDGE_PT
+                                    and right <= line[2] + _UNDERLINE_EDGE_PT
+                                    for line in lines
+                                ):
+                                    rules.append(
+                                        (left, edge_y, right, edge_y + max(0.0, width))
+                                    )
+                offset += 4
+        else:
+            for segment in segments:
+                for left, top, right, bottom in _stroke_boxes(segment):
+                    if bottom - top > _MAX_THICKNESS_PT:
+                        continue
+                    if right - left < min_width:
+                        continue
+                    y = (top + bottom) / 2
+                    if any(
+                        abs(y - line[3]) < _UNDERLINE_PROXIMITY_PT
+                        and left >= line[0] - _UNDERLINE_EDGE_PT
+                        and right <= line[2] + _UNDERLINE_EDGE_PT
+                        for line in lines
+                    ):
+                        continue
+                    rules.append((left, y, right, y + max(bottom - top, width)))
     rules.sort(key=lambda box: box[1])
     # Vec::dedup_by compares the next candidate with the last retained one.
     kept: list[BBox] = []

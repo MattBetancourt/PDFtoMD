@@ -4,14 +4,14 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pdftomd"
-version = "0.3.31"
+version = "0.3.51"
 description = "PDFtoMD: local PDF text and table extraction to Markdown"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 requires-python = ">=3.12"
 dependencies = [
-  "pymupdf==1.27.2.3",
+  "pymupdf==2.2",
   "pdfminer.six==20251230",
   "Pillow==12.2.0",
   "pypdf==6.12.1",
