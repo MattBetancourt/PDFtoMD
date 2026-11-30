@@ -100,8 +100,8 @@ These are the direct requirements of `pdftomd`:
 | --- | --- | --- |
 | PyMuPDF 2.2 | AGPL-3.0 or Artifex Commercial License (dual) | https://github.com/pymupdf/pymupdf |
 | pdfminer.six 20251230 | MIT | https://github.com/pdfminer/pdfminer.six |
-| Pillow 12.2.0 | MIT-CMU | https://github.com/python-pillow/Pillow |
-| pypdf 6.12.1 | BSD-3-Clause | https://github.com/py-pdf/pypdf |
+| Pillow 13.0.0 | MIT-CMU | https://github.com/python-pillow/Pillow |
+| pypdf 6.21.4 | BSD-3-Clause | https://github.com/py-pdf/pypdf |
 
 Installing them also installs these transitive packages (versions as resolved on
 2026-11-29 for Windows, Python 3.12):
