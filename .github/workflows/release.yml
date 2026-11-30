@@ -1,13 +1,22 @@
 name: Release draft
-# Runs only for pushed version tags. It verifies the tag, builds the source
-# archive and the wheel from that archive, smoke-tests the installed wheel on
-# Ubuntu and Windows, then attaches the tested files and SHA256SUMS to a DRAFT
-# GitHub Release. It never publishes a release and never uploads to PyPI.
+# Build the approved version and smoke-test the wheel before preparing a draft.
 on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Approved release tag (vX.Y.Z)
+        required: true
+        type: string
+      commit:
+        description: Approved full commit SHA on main
+        required: true
+        type: string
   push:
     tags: ['v*']
 permissions:
   contents: read
+env:
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 jobs:
   build:
     name: Verify tag and build distributions
@@ -24,14 +33,26 @@ jobs:
           python-version: '3.12'
           enable-cache: false
       - name: Verify tag, package version, and changelog
+        env:
+          APPROVED_COMMIT: ${{ inputs.commit }}
         shell: bash
         run: |
+          commit=$(git rev-parse HEAD)
+          git merge-base --is-ancestor "$commit" origin/main
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            if [[ "$GITHUB_REF" != refs/heads/main || "$APPROVED_COMMIT" != "$commit" ]]; then
+              echo 'Run from main and enter its approved full commit SHA.' >&2
+              exit 1
+            fi
+          fi
           mkdir -p dist
-          uv run --no-project --python 3.12 python scripts/release_notes.py "$GITHUB_REF_NAME" > dist/release-notes.md
-          git merge-base --is-ancestor HEAD origin/main
-          test "$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")" = "$(git rev-parse HEAD)"
+          uv run --no-project --python 3.12 python scripts/release_notes.py "$RELEASE_TAG" > dist/release-notes.md
+          tag_ref="refs/tags/$RELEASE_TAG"
+          if [[ "$GITHUB_EVENT_NAME" == push ]] || git show-ref --verify --quiet "$tag_ref"; then
+            test "$(git rev-parse "$tag_ref^{commit}")" = "$commit"
+          fi
           printf '\nCommit: `%s`\n\n[Initial draft build and installed-wheel checks](%s/%s/actions/runs/%s)\n' \
-            "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> dist/release-notes.md
+            "$commit" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> dist/release-notes.md
       - name: Build sdist and wheel from sdist
         shell: bash
         run: |
@@ -85,10 +106,9 @@ jobs:
     permissions:
       contents: write
     concurrency:
-      group: release-${{ github.ref }}
+      group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
       cancel-in-progress: false
     env:
-      RELEASE_TAG: ${{ github.ref_name }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
@@ -111,10 +131,36 @@ jobs:
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
             --jq '.[] | [.tag_name, .draft] | @tsv' > "$RUNNER_TEMP/releases.tsv"
           release_state=$(awk -F '\t' -v tag="$RELEASE_TAG" '$1 == tag { print $2 }' "$RUNNER_TEMP/releases.tsv")
+          if [[ "$release_state" == false ]]; then
+            echo "Release $RELEASE_TAG is already published; leaving it unchanged."
+            exit 0
+          fi
+          if [[ -n "$release_state" && "$release_state" != true ]]; then
+            echo "Unexpected release state: $release_state" >&2
+            exit 1
+          fi
+
+          commit=$(git rev-parse HEAD)
+          tag_ref="refs/tags/$RELEASE_TAG"
+          refs=$(git ls-remote --tags origin "$tag_ref" "$tag_ref^{}")
+          tag_commit=$(awk -v ref="$tag_ref" '
+            $2 == ref { direct = $1 }
+            $2 == ref "^{}" { peeled = $1 }
+            END { print (peeled ? peeled : direct) }
+          ' <<< "$refs")
+          if [[ -z "$tag_commit" && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            tag_object=$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/tags" \
+              -f tag="$RELEASE_TAG" -f message="Release $RELEASE_TAG" -f object="$commit" -f type=commit \
+              -f 'tagger[name]=github-actions[bot]' -f 'tagger[email]=41898282+github-actions[bot]@users.noreply.github.com' \
+              --jq .sha)
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="$tag_ref" -f sha="$tag_object" --jq .ref
+          elif [[ "$tag_commit" != "$commit" ]]; then
+            echo "Expected $tag_ref to point to $commit, found ${tag_commit:-no tag}." >&2
+            exit 1
+          fi
+
           case "$release_state" in
-            false)
-              echo "Release $RELEASE_TAG is already published; leaving it unchanged."
-              ;;
             true)
               gh release upload "$RELEASE_TAG" dist/*.whl dist/*.tar.gz dist/SHA256SUMS --clobber
               ;;
@@ -122,9 +168,5 @@ jobs:
               gh release create "$RELEASE_TAG" dist/*.whl dist/*.tar.gz dist/SHA256SUMS \
                 --verify-tag --draft --title "PDFtoMD $RELEASE_TAG" \
                 --notes-file dist/release-notes.md
-              ;;
-            *)
-              echo "Unexpected release state: $release_state" >&2
-              exit 1
               ;;
           esac
