@@ -14,7 +14,7 @@ dependencies = [
   "pymupdf==2.2",
   "pdfminer.six==20251230",
   "Pillow==12.2.0",
-  "pypdf==6.12.1",
+  "pypdf==6.21.4",
 ]
 
 [project.optional-dependencies]
