@@ -4,6 +4,7 @@ User-facing changes and release history for PDFtoMD.
 
 ## Unreleased
 
+- Install the PDFtoMD skill in coding agents for local PDF extraction.
 - Process multiple PDFs and directories, including recursive directory trees,
   with per-document reports or aggregate JSON output.
 - Use `--fail-on-warning`, `--quiet`, and `--version` for scripted workflows.
