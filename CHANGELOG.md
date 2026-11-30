@@ -4,6 +4,8 @@ User-facing changes and release history for PDFtoMD.
 
 ## Unreleased
 
+- Update runtime dependencies: `Pillow` (`12.2.0` -> `13.0.0`) and `pypdf`
+  (`6.12.1` -> `6.21.4`).
 - Install the PDFtoMD skill in coding agents for local PDF extraction.
 - Process multiple PDFs and directories, including recursive directory trees,
   with per-document reports or aggregate JSON output.
