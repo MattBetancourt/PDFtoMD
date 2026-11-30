@@ -128,7 +128,16 @@ Appendix notes with partial glyph decoding.
 
 See the [changelog](https://github.com/MattBetancourt/PDFtoMD/blob/main/CHANGELOG.md) for changes by version.
 
-Requires Python 3.12 or newer. `PDFtoMD` is distributed through [GitHub Releases](https://github.com/MattBetancourt/PDFtoMD/releases) (not PyPI). Download the wheel from the target release and install it locally:
+PDFtoMD is distributed through [GitHub Releases](https://github.com/MattBetancourt/PDFtoMD/releases) and requires Python 3.12 or newer.
+
+For the CLI, install [uv](https://docs.astral.sh/uv/getting-started/installation/) and run:
+
+```sh
+uv tool install --python 3.12 https://github.com/MattBetancourt/PDFtoMD/releases/download/v0.3.51/pdftomd-0.3.51-py3-none-any.whl
+pdftomd --help
+```
+
+If `pdftomd` is not on your PATH, run `uv tool update-shell` and restart your shell. To use the Python library, download the wheel from the target release and install it in your Python environment:
 
 ```sh
 pip install ./pdftomd-0.3.51-py3-none-any.whl
