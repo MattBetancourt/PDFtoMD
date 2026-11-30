@@ -59,7 +59,7 @@ jobs:
           uv build --sdist --out-dir dist .
           uv build --wheel --out-dir dist dist/pdftomd-*.tar.gz
           ls -l dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-dist
           path: dist/
