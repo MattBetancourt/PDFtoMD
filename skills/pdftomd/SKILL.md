@@ -1,6 +1,7 @@
 ---
 name: pdftomd
 description: Convert local PDFs to layout-aware Markdown or extract PDF tables with PDFtoMD. Use for page-range extraction, local OCR of scanned PDFs, or batch conversion when the installed CLI supports it.
+compatibility: Requires shell access, Python 3.12 or newer, and PDFtoMD installed in the agent's environment. OCR requires an optional local backend.
 ---
 
 # PDFtoMD
@@ -23,12 +24,14 @@ that environment, following its normal dependency setup.
   `pdftomd "report.pdf" --tables-output "tables"`. Add `-o "report.md"` to also
   save Markdown. Read the CSVs when table values or row boundaries matter.
 - For a scan or unexpectedly sparse text, run `pdftomd "report.pdf" --analyze`
-  and inspect `verdict` and `pages_needing_ocr`. If OCR is needed, retry with
-  `--ocr-fallback`, which replaces the embedded text on pages it OCRs. Use
-  `--ocr-engine tesseract` with the `ocr-tesseract` wheel extra and the system
-  Tesseract executable, or `--ocr-engine rapid` with the `ocr-rapid` extra.
-  If help lists `--check-ocr`, probe with
-  `pdftomd --check-ocr --ocr-engine tesseract` or select `rapid` as appropriate.
+  and inspect `verdict` and `pages_needing_ocr`. If OCR is needed, honor the
+  user's backend choice or use a backend that's already set up. If neither is
+  set up, default to Tesseract, which requires the `ocr-tesseract` wheel extra
+  and the system Tesseract executable. RapidOCR uses the `ocr-rapid` extra.
+  If help lists `--check-ocr`, probe the chosen backend with
+  `pdftomd --check-ocr --ocr-engine tesseract` (or `rapid` for RapidOCR).
+  Retry extraction with `--ocr-fallback` and the chosen `--ocr-engine`.
+  OCR replaces the embedded text on pages it OCRs.
 
 ## Convert multiple PDFs
 
