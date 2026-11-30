@@ -7,7 +7,7 @@ Local-first Python library and CLI for converting PDFs into layout-aware Markdow
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-475569?style=flat-square)](LICENSE)
 [![Packaging CI](https://img.shields.io/github/actions/workflow/status/MattBetancourt/PDFtoMD/ci.yml?style=flat-square&label=packaging%20ci)](https://github.com/MattBetancourt/PDFtoMD/actions/workflows/ci.yml)
 
-[Benchmarks](#benchmarks-and-trade-offs) · [Architecture](#architecture) · [Output](#what-the-output-looks-like) · [Install](#install) · [Usage](#usage) · [Limitations](#limitations) · [License](#license)
+[Benchmarks](#benchmarks-and-trade-offs) · [Architecture](#architecture) · [Output](#what-the-output-looks-like) · [Install](#install) · [Agent skill](#coding-agent-skill) · [Usage](#usage) · [Limitations](#limitations) · [License](#license)
 
 ## Overview
 
@@ -146,6 +146,24 @@ pip install "./pdftomd-0.3.51-py3-none-any.whl[ocr-rapid]"
 - **RapidOCR (`[ocr-rapid]`):** Installs `rapidocr`, `onnxruntime`, and `opencv-python` for detection-first PP-OCRv6; useful on photo pages or sparse captions, weaker on dense equations.
 
 </details>
+
+### Coding agent skill
+
+Install the [PDFtoMD skill](skills/pdftomd/SKILL.md) in a coding agent that supports
+the [Agent Skills format](https://agentskills.io/specification). From your project,
+run the [Skills CLI](https://github.com/vercel-labs/skills) and choose your agent.
+
+```sh
+npx skills add MattBetancourt/PDFtoMD --skill pdftomd
+```
+
+For a manual install, copy the `skills/pdftomd` folder into your agent's skill
+directory. Use `.agents/skills/` in the project for Codex or `.claude/skills/`
+for Claude Code. Install the PDFtoMD wheel separately in the environment the
+agent uses to run commands.
+
+Try asking your agent, “Use the pdftomd skill to convert pages 3–7 of
+`report.pdf` to `report.md`.”
 
 ## Usage
 
