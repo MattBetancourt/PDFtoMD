@@ -19,13 +19,54 @@ import pymupdf
 import pdftomd
 
 
+def check_batch(cli: str, work: Path, source: Path, env: dict[str, str]) -> None:
+    """Exercise directory reports and partial JSON results in the installed CLI."""
+    inbox = work / "inbox"
+    inbox.mkdir()
+    first = Path(shutil.copyfile(source, inbox / "a.pdf"))
+    second = inbox / "b.pdf"
+    with pymupdf.open() as document:
+        document.new_page().insert_text((72, 72), "Second document body.")
+        document.save(second)
+
+    reports = work / "reports"
+    flags = ["--workers", "1", "--no-cache"]
+    written = subprocess.run(
+        [cli, str(inbox), "--output-dir", str(reports), *flags],
+        cwd=work,
+        env=env,
+        check=False,
+        capture_output=True,
+        encoding="utf-8",
+    )
+    assert written.returncode == 0, written.stderr
+    names = sorted(reports.glob("*.md"))
+    assert [path.name.split("_")[0] for path in names] == ["a", "b"], names
+    assert "Portable document page 1" in names[0].read_text(encoding="utf-8")
+    assert "Second document body." in names[1].read_text(encoding="utf-8")
+
+    broken = work / "broken.pdf"
+    broken.write_bytes(b"not a PDF")
+    batch = subprocess.run(
+        [cli, str(first), str(broken), str(second), "--json", *flags],
+        cwd=work,
+        env=env,
+        check=False,
+        capture_output=True,
+        encoding="utf-8",
+    )
+    assert batch.returncode == 1 and "broken.pdf" in batch.stderr, batch.stderr
+    documents = json.loads(batch.stdout)["documents"]
+    assert [Path(item["source"]).name for item in documents] == ["a.pdf", "b.pdf"]
+    assert "Second document body." in documents[1]["markdown"]
+
+
 def main() -> None:
     """Smoke public API, CLI, module, native worker imports and cache identity."""
     from pdftomd import extract_text_from_pdf
     from pdftomd.concurrency import ProcessPoolExecutor
 
-    assert pdftomd.__version__ == "0.3.51"
-    assert importlib.metadata.version("pdftomd") == "0.3.51"
+    assert pdftomd.__version__ == importlib.metadata.version("pdftomd")
     assert importlib.util.find_spec("pdf_text_extractor") is None
     assert importlib.util.find_spec("pytesseract") is None
     assert shutil.which("pdftomd") is not None
@@ -104,6 +145,26 @@ def main() -> None:
             capture_output=True,
         )
         assert output_file.read_text(encoding="utf-8").strip() == single.strip()
+        check_batch(commands[0][0], work, pdf, env)
+        version = subprocess.check_output(
+            [commands[0][0], "--version"], cwd=work, env=env, encoding="utf-8"
+        )
+        assert version.strip() == f"pdftomd {pdftomd.__version__}"
+        preflight = subprocess.run(
+            [commands[0][0], "--check-ocr"],
+            cwd=work,
+            env=env,
+            check=False,
+            capture_output=True,
+            encoding="utf-8",
+        )
+        assert preflight.returncode == 1, preflight.stderr
+        report = json.loads(preflight.stdout)
+        assert report["selected_engine"] == "tesseract" and not report["available"]
+        assert (
+            "github.com/MattBetancourt/PDFtoMD.git"
+            in report["backends"]["tesseract"]["message"]
+        )
         print(
             json.dumps(
                 {
@@ -114,7 +175,7 @@ def main() -> None:
                     "workers": 2,
                     "markdown_sha256": hashlib.sha256(single.encode()).hexdigest(),
                     "cache_entries": len(cache_files),
-                    "checks": "API sequential/parallel; CLI stdout/file; module; help; cache reuse; no aliases; base-only",
+                    "checks": "API sequential/parallel; CLI stdout/file/batch; module; help; version; OCR preflight; cache reuse; no aliases; base-only",
                 },
                 indent=2,
             )

@@ -43,6 +43,7 @@ from pdftomd.metadata import (
     selected_page_numbers,
 )
 from pdftomd.ocr import (
+    DEFAULT_OCR_TIMEOUT,
     OCR_DPI,
     append_backend_warning,
     emit_backend_stderr,
@@ -59,6 +60,7 @@ from pdftomd.types import (
     ExtractionOptions,
     PageResult,
     WarningKind,
+    require_positive_int,
     require_positive_int_dpi,
 )
 
@@ -265,6 +267,7 @@ def extract_text_from_pdf(
     output_file: Path | None = None,
     workers: int | None = None,
     ocr_dpi: int = OCR_DPI,
+    ocr_timeout: int = DEFAULT_OCR_TIMEOUT,
     ocr_engine: str = "tesseract",
     fast: bool = False,
     include_summary: bool = False,
@@ -280,7 +283,7 @@ def extract_text_from_pdf(
 
     Raises:
         RuntimeError: If extraction fails, the PDF is encrypted/unhandled, or no text is recoverable.
-        ValueError: If ``ocr_dpi`` is not a positive ``int``.
+        ValueError: If ``ocr_dpi`` or ``ocr_timeout`` is not a positive ``int``.
     """
     if options is None:
         options = ExtractionOptions(
@@ -293,6 +296,7 @@ def extract_text_from_pdf(
             output_file=output_file,
             workers=workers,
             ocr_dpi=ocr_dpi,
+            ocr_timeout=ocr_timeout,
             ocr_engine=ocr_engine,
             fast=fast,
             include_summary=include_summary,
@@ -334,7 +338,7 @@ def extract_with_tables(
 
     Raises:
         RuntimeError: If extraction fails, the PDF is encrypted/unhandled, or no text is recoverable.
-        ValueError: If ``ocr_dpi`` is not a positive ``int``.
+        ValueError: If ``ocr_dpi`` or ``ocr_timeout`` is not a positive ``int``.
     """
     with discard_new_artefacts_on_error(
         images_output=options.images_output, output_file=options.output_file
@@ -350,9 +354,11 @@ def _extract_with_tables(
     pages, images_output = options.pages, options.images_output
     output_file, workers = options.output_file, options.workers
     ocr_dpi, ocr_engine = options.ocr_dpi, options.ocr_engine
+    ocr_timeout = options.ocr_timeout
     fast, cache_dir = options.fast, options.cache_dir
     tables: list[tuple[int, TableGrid]] | None = None
     require_positive_int_dpi(ocr_dpi, "ocr_dpi")
+    require_positive_int(ocr_timeout, "ocr_timeout")
 
     cache = (
         get_result_cache()
@@ -421,6 +427,7 @@ def _extract_with_tables(
                 output_file=output_file,
                 ocr_dpi=ocr_dpi,
                 ocr_engine=ocr_engine,
+                ocr_timeout=ocr_timeout,
             )
             extracted_pages = [
                 _as_page_result(p, check_corruption=options.ocr_fallback)
@@ -492,6 +499,7 @@ def _extract_with_tables(
                     output_file=output_file,
                     ocr_dpi=ocr_dpi,
                     ocr_engine=ocr_engine,
+                    ocr_timeout=ocr_timeout,
                 )
                 ocr_results_list = [
                     _as_page_result(p, check_corruption=options.ocr_fallback)

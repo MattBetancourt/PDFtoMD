@@ -66,8 +66,11 @@ _ENTRY_RE: re.Pattern[str] = re.compile(r"^pdftomd-[0-9a-f]{64}\.md$")
 
 
 # Options that do not change the cached text. ``include_summary`` is applied
-# when the cached text is returned, so one entry serves both settings.
-_UNKEYED_OPTIONS: frozenset[str] = frozenset({"cache_dir", "include_summary"})
+# when the cached text is returned, so one entry serves both settings;
+# ``ocr_timeout`` only limits subprocess duration and does not alter valid output.
+_UNKEYED_OPTIONS: frozenset[str] = frozenset(
+    {"cache_dir", "include_summary", "ocr_timeout"}
+)
 
 _FINGERPRINT_MEMO: dict[bool, str] = {}
 
