@@ -13,8 +13,8 @@ requires-python = ">=3.12"
 dependencies = [
   "pymupdf==2.2",
   "pdfminer.six==20251230",
-  "Pillow==12.2.0",
-  "pypdf==6.12.1",
+  "Pillow==13.0.0",
+  "pypdf==6.21.4",
 ]
 
 [project.optional-dependencies]
