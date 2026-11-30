@@ -16,7 +16,7 @@ from pdftomd.artefacts import (
 )
 from pdftomd.stderr_warnings import emit_warning
 from pdftomd.table_format import source_id, source_qualified_name
-from pdftomd.types import require_positive_int_dpi
+from pdftomd.types import require_positive_int, require_positive_int_dpi
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -325,8 +325,9 @@ def list_page_images(pdf_path: Path, pages: str | None = None) -> list[dict[str,
         import pymupdf as fitz  # pymupdf is canonical; fitz is the deprecated alias
     except ModuleNotFoundError as exc:
         raise RuntimeError(
-            "Image inventory requires PyMuPDF. Install dependencies with "
-            "`pip install -e .`."
+            "Image inventory requires PyMuPDF (`pymupdf`, a core dependency of "
+            "pdftomd). Reinstall pdftomd or install "
+            "`pymupdf` in your active environment."
         ) from exc
 
     from pdftomd.metadata import (
@@ -399,7 +400,10 @@ def write_contact_sheets(
 
     Raises:
         RuntimeError: If Pillow is not installed.
+        ValueError: If ``cols`` or ``max_per_sheet`` is not a positive ``int``.
     """
+    require_positive_int(cols, "cols")
+    require_positive_int(max_per_sheet, "max_per_sheet")
     if not images_output.exists() or not images_output.is_dir():
         return []
 
@@ -447,8 +451,9 @@ def write_contact_sheets(
         from PIL import Image, ImageDraw, ImageFont
     except ModuleNotFoundError as exc:
         raise RuntimeError(
-            "Contact sheet generation requires Pillow. Install dependencies with "
-            "`pip install -e .`."
+            "Contact sheet generation requires Pillow (`Pillow`, a core "
+            "dependency of pdftomd). Reinstall pdftomd or "
+            "install `Pillow` in your active environment."
         ) from exc
 
     font = ImageFont.load_default()
@@ -563,8 +568,9 @@ def render_page_images(
         import pymupdf as fitz  # pymupdf is canonical; fitz is the deprecated alias
     except ModuleNotFoundError as exc:
         raise RuntimeError(
-            "Page image rendering requires PyMuPDF. Install dependencies with "
-            "`pip install -e .`."
+            "Page image rendering requires PyMuPDF (`pymupdf`, a core "
+            "dependency of pdftomd). Reinstall pdftomd or "
+            "install `pymupdf` in your active environment."
         ) from exc
 
     from pdftomd.metadata import (

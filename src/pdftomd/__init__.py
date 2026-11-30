@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-__version__ = "0.3.51"
+from pdftomd._version import __version__ as __version__
 
 if TYPE_CHECKING:
     from pdftomd.cli import main, parse_args

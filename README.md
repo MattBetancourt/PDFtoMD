@@ -126,6 +126,8 @@ Appendix notes with partial glyph decoding.
 
 ## Install
 
+See the [changelog](https://github.com/MattBetancourt/PDFtoMD/blob/main/CHANGELOG.md) for changes by version.
+
 Requires Python 3.12 or newer. `PDFtoMD` is distributed through [GitHub Releases](https://github.com/MattBetancourt/PDFtoMD/releases) (not PyPI). Download the wheel from the target release and install it locally:
 
 ```sh
@@ -157,25 +159,43 @@ pdftomd report.pdf -o report.md
 # Select pages, tune workers, and enable selective OCR fallback
 pdftomd report.pdf --pages 1-5 --workers 2 --ocr-fallback -o report.md
 
+# Process a directory tree, or emit structured reports for several PDFs
+pdftomd ./incoming --recursive --output-dir ./reports
+pdftomd first.pdf second.pdf --json
+
+# Check the selected local OCR backend before processing
+pdftomd --check-ocr --ocr-engine rapid
+
 # Export images, contact sheet, and CSV tables in one run
 pdftomd report.pdf --images-output ./images --contact-sheet sheet.png --tables-output ./tables -o report.md
 ```
 
 | Flag | Effect |
 |---|---|
-| `-o`, `--output PATH` | Write UTF-8 LF Markdown to `PATH` (default: `stdout`). |
+| `-o`, `--output PATH` | Write UTF-8 LF Markdown for one PDF to `PATH` (default: `stdout`); `-o -` explicitly selects stdout. |
+| `-r`, `--recursive` | Include nested PDFs in directory inputs; without it, only direct PDF children are selected. |
+| `--output-dir DIR` | Write a source-qualified Markdown or JSON report per PDF; required for multi-PDF Markdown. Mutually exclusive with `-o`. |
+| `--json` | Emit structured reports with Markdown, page and warning details, and artifact paths. Multi-PDF stdout contains a `documents` array. |
+| `-q`, `--quiet` | Suppress incidental status and batch summary lines while retaining primary output and diagnostics. |
+| `--fail-on-warning` | Publish outputs and exit 3 if any extracted document has a page warning; hard errors exit 1. |
+| `-V`, `--version` | Print the version and exit. |
 | `--pages SPEC` | 1-indexed page selection, e.g. `1-3,7` (default: all pages). |
 | `--workers N` | Worker processes (default: auto `min(cpu_count, pages, 8)` capped by RAM at ~500 MiB/worker). |
 | `--fast` | Skip heading-tier clustering and paragraph reflow while keeping reading order, tables, and warnings. |
 | `--plain` | Omit `<!-- Page N -->` comments and `---` page separators. |
 | `--ocr-fallback` / `--force-ocr` | Opt-in OCR on unreliable/wordless pages, or force whole-page OCR (mutually exclusive). |
 | `--ocr-engine {tesseract,rapid}` | Select local OCR backend (default: `tesseract`; `--ocr-dpi` defaults to `300`). |
+| `--check-ocr` | With no input paths, report the selected backend's availability as JSON; exit 0 if usable, 1 otherwise. |
+| `--ocr-timeout SECONDS` | Set the positive per-page Tesseract recognition timeout (default: 60 seconds). |
+| `--cache-dir DIR` / `--no-cache` | Override the cache directory or disable caching, even when the environment variable is set. |
 | `--no-heuristics` | Disable heuristic corruption/wordless OCR routing while keeping deterministic font warnings. |
 | `--images-output DIR` | Export embedded rasters (`>=30` units) and dense vector PNGs; pair with `--contact-sheet PATH`. |
 | `--render-pages DIR` | Render selected pages as full-page PNGs (`--dpi` defaults to `150`) and exit. |
-| `--tables-output DIR` | Export detected tables as collision-safe CSV files (combine with `-o` to also write Markdown). |
+| `--tables-output DIR` | Export detected tables as collision-safe CSV files; add `-o`, `--output-dir`, `-o -`, or `--json` to also emit a report. |
 | `--include-summary` | Prepend `<!-- extraction-summary: ... -->` as line 1 of the Markdown output. |
 | `--analyze` / `--metadata` / `--list-images` | Print JSON routing verdict, full metadata/font-risk assessment, or embedded image inventory and exit. |
+
+Supply one or more PDFs or directories. Directory inputs include direct PDF children in sorted order, including `.PDF`; `--recursive` includes nested PDFs. An empty directory selection fails before output is written. In a batch, a failed PDF rolls back the files it created and processing continues for the others. Aggregate JSON retains successful documents even when the batch exits with a failure, so check stderr and the exit status. Multi-PDF metadata, analysis, and image inventory return an ordered array of source/result objects.
 
 Run `pdftomd --help` (or `python -m pdftomd --help`) for the full option list.
 
@@ -187,6 +207,8 @@ Run `--analyze` on unknown batches to inspect `verdict` (`text_based`, `needs_oc
 pdftomd batch_doc.pdf --analyze
 pdftomd batch_doc.pdf --metadata
 ```
+
+OCR replaces the page's embedded text, so native table and body structure on that page is lost. When recognition fails or times out, embedded text is retained with a warning. If the backend is unavailable, the output retains embedded text and reports `ocr_backend_unavailable`. A page that cannot be rendered gets `ocr_page_render_failed`; other pages continue. No recoverable text raises an error. When possible, an OCR fallback page image is saved in `--images-output`, or alongside the report written by `-o` or `--output-dir`, for visual inspection.
 
 ### Python API
 
@@ -213,13 +235,13 @@ if not meta["needs_password"]:
 
 ### Caching
 
-Result caching is opt-in and disabled by default when `PDFTOMD_CACHE_DIR` is unset (pass `cache_dir=None` to force-disable it). Enable it per call via `cache_dir` or process-wide via `PDFTOMD_CACHE_DIR`:
+Result caching is opt-in and disabled by default when `PDFTOMD_CACHE_DIR` is unset (pass `cache_dir=None` to force-disable it). Enable it per call via `cache_dir`, on the CLI via `--cache-dir`, or process-wide via `PDFTOMD_CACHE_DIR`:
 
 ```sh
 export PDFTOMD_CACHE_DIR=./.cache/pdftomd
 ```
 
-Cache entries use the `pdftomd-` prefix, are bounded to 128 entries, and key on document bytes, selected pages, extraction options, and backend versions. Requests that write side-effect files (`images_output` or `output_file`), trigger OCR fallback, or encounter OCR timeouts, page render failures, low-confidence/empty OCR results, unavailable OCR backends, or page/table extraction failures bypass the cache.
+`--cache-dir` overrides the environment variable; `--no-cache` disables caching. Set the environment variable before the first process-wide cache use. Entries use the `pdftomd-` prefix, are bounded to 128 entries, and key on document bytes, selected pages, extraction options, and backend versions. Requests that write side-effect files (`images_output` or `output_file`, including CLI `-o PATH`), actually run OCR fallback, or encounter degraded OCR or page/table extraction failures bypass the cache. Explicit `-o -` writes to stdout and remains cacheable. Cache errors and corrupt entries do not fail extraction.
 
 ## Limitations
 

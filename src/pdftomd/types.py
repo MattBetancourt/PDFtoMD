@@ -33,6 +33,21 @@ class BlockType(IntEnum):
 DEFAULT_CACHE_SENTINEL = "..."
 
 
+def require_positive_int(value: object, name: str) -> None:
+    """Validate that an option value is a positive integer.
+
+    Args:
+        value: The value passed by the caller.
+        name: The option or parameter name used in the error message.
+
+    Raises:
+        ValueError: If ``value`` is not an ``int`` (a ``bool`` is rejected)
+            or is not positive.
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+
+
 def require_positive_int_dpi(value: object, name: str) -> None:
     """Validate a resolution option.
 
@@ -44,8 +59,7 @@ def require_positive_int_dpi(value: object, name: str) -> None:
         ValueError: If ``value`` is not an ``int`` (a ``bool`` is not one here)
             or is not positive.
     """
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError(f"{name} must be a positive integer")
+    require_positive_int(value, name)
 
 
 @dataclass(frozen=True)
@@ -59,6 +73,7 @@ class ExtractionOptions:
     pages: str | None = None
     workers: int | None = None
     ocr_dpi: int = 300
+    ocr_timeout: int = 60
     ocr_engine: str = "tesseract"
     fast: bool = False
     include_summary: bool = False

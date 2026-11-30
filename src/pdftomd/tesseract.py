@@ -87,12 +87,13 @@ def tesseract_binary_version() -> str:
 
 _TESSERACT_WRAPPER_MISSING_MESSAGE = (
     "Tesseract OCR backend unavailable: the pytesseract Python wrapper is not installed.\n"
-    'Install it with: pip install "pdftomd[ocr-tesseract]"'
+    "Install the [ocr-tesseract] extra from GitHub or a local wheel/checkout, e.g.:\n"
+    '  pip install "pdftomd[ocr-tesseract] @ '
+    'git+https://github.com/MattBetancourt/PDFtoMD.git"'
 )
 _PYTESSERACT_IMPORT_ERROR_MESSAGE = _TESSERACT_WRAPPER_MISSING_MESSAGE
 _TESSERACT_BINARY_MISSING_MESSAGE = (
     "Tesseract OCR backend unavailable: the tesseract executable was not found.\n"
-    'Install the Python wrapper with: pip install "pdftomd[ocr-tesseract]"\n'
     "Install the tesseract binary:\n"
     "  macOS:         brew install tesseract\n"
     "  Debian/Ubuntu: sudo apt-get install tesseract-ocr\n"
@@ -104,7 +105,9 @@ _TESSERACT_NOT_FOUND_MESSAGE = _TESSERACT_BINARY_MISSING_MESSAGE
 _RAPID_BACKEND_MISSING_MESSAGE = (
     "Rapid OCR backend unavailable: rapidocr, onnxruntime, or opencv-python is "
     "not installed.\n"
-    'Install it with: pip install "pdftomd[ocr-rapid]"'
+    "Install the [ocr-rapid] extra from GitHub or a local wheel/checkout, e.g.:\n"
+    '  pip install "pdftomd[ocr-rapid] @ '
+    'git+https://github.com/MattBetancourt/PDFtoMD.git"'
 )
 
 

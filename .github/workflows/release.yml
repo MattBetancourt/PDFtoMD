@@ -23,16 +23,15 @@ jobs:
           version: '0.13.1'
           python-version: '3.12'
           enable-cache: false
-      - name: Require a stable version tag on main that matches the package version
+      - name: Verify tag, package version, and changelog
         shell: bash
         run: |
-          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          mkdir -p dist
+          uv run --no-project --python 3.12 python scripts/release_notes.py "$GITHUB_REF_NAME" > dist/release-notes.md
           git merge-base --is-ancestor HEAD origin/main
-          test "$(git rev-parse "$GITHUB_REF_NAME^{commit}")" = "$(git rev-parse HEAD)"
-          version=$(uv run --no-project --python 3.12 python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
-          package=$(uv run --no-project --python 3.12 python -c "import ast, pathlib; tree = ast.parse(pathlib.Path('src/pdftomd/__init__.py').read_text(encoding='utf-8')); print(next(n.value.value for n in tree.body if isinstance(n, ast.Assign) and any(getattr(t, 'id', '') == '__version__' for t in n.targets)))")
-          test "$version" = "$package"
-          test "$GITHUB_REF_NAME" = "v$version"
+          test "$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")" = "$(git rev-parse HEAD)"
+          printf '\nCommit: `%s`\n\n[Initial draft build and installed-wheel checks](%s/%s/actions/runs/%s)\n' \
+            "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> dist/release-notes.md
       - name: Build sdist and wheel from sdist
         shell: bash
         run: |
@@ -121,8 +120,8 @@ jobs:
               ;;
             '')
               gh release create "$RELEASE_TAG" dist/*.whl dist/*.tar.gz dist/SHA256SUMS \
-                --verify-tag --draft --title "$RELEASE_TAG" --generate-notes \
-                --notes "Commit: $GITHUB_SHA. Validation: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. Draft only; review before publishing."
+                --verify-tag --draft --title "PDFtoMD $RELEASE_TAG" \
+                --notes-file dist/release-notes.md
               ;;
             *)
               echo "Unexpected release state: $release_state" >&2

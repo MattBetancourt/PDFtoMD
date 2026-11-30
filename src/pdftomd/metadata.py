@@ -57,8 +57,9 @@ def load_pdf_reader() -> type[PdfReader]:
         return PdfReader
     except ModuleNotFoundError as exc:
         raise RuntimeError(
-            "PDF extraction requires pypdf. Install dependencies with "
-            "`pip install -e .`."
+            "PDF extraction requires pypdf (a core dependency of "
+            "pdftomd). Reinstall pdftomd or install "
+            "`pypdf` in your active environment."
         ) from exc
 
 
@@ -490,9 +491,9 @@ def get_pdf_metadata(pdf_path: Path, *, assess: bool = True) -> dict[str, Any]:
             f"[extract_pdf_text] fitz metadata extraction unavailable/failed "
             f"({type(exc).__name__}: {exc}); falling back to pypdf.",
         )
+        reader_cls = load_pdf_reader()
         from pypdf.errors import FileNotDecryptedError
 
-        reader_cls = load_pdf_reader()
         with open(pdf_path, "rb") as f:
             reader = reader_cls(f)
             page_count: int | None

@@ -199,7 +199,16 @@ def source_qualified_name(pdf_path: Path | None, suffix: str) -> str:
     if pdf_path is None:
         return suffix
 
-    suffix = f"{source_id(pdf_path)}_{suffix}"
+    return _bounded_source_name(pdf_path, f"{source_id(pdf_path)}_{suffix}")
+
+
+def source_qualified_stem(pdf_path: Path, extension: str) -> str:
+    """Return a byte-bounded report name with a path-derived id and extension."""
+    return _bounded_source_name(pdf_path, f"{source_id(pdf_path)}.{extension}")
+
+
+def _bounded_source_name(pdf_path: Path, suffix: str) -> str:
+    """Keep the full suffix and fit the readable stem in the remaining bytes."""
     available_stem_bytes = _MAX_FILENAME_BYTES - len(suffix.encode("utf-8")) - 1
     stem = pdf_path.stem.encode("utf-8")[:available_stem_bytes].decode(
         "utf-8", errors="ignore"
@@ -253,6 +262,7 @@ __all__ = [
     "sanitize_cell",
     "source_id",
     "source_qualified_name",
+    "source_qualified_stem",
     "table_quality_issues",
     "to_markdown_table",
     "write_extracted_tables",

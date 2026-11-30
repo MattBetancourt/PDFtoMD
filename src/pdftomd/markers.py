@@ -265,6 +265,50 @@ def format_extraction_summary(
 
 
 _SUMMARY_LINE_PREFIX = "<!-- extraction-summary: "
+_SUMMARY_MIRROR_PREFIX = "extraction-summary: "
+_SUMMARY_BODY_RE = re.compile(
+    r"pages_with_warnings=\[(?P<pages>[0-9]+(?:, [0-9]+)*)?\] "
+    r"warning_counts=\{(?P<counts>[^\s:,\[\]{}]+:[0-9]+"
+    r"(?:, [^\s:,\[\]{}]+:[0-9]+)*)?\}"
+)
+
+
+def parse_extraction_summary(line: str) -> tuple[list[int], dict[str, int]]:
+    """Parse the machine-readable verdict written by ``format_extraction_summary``.
+
+    Accepts the full ``<!-- extraction-summary: ... -->`` comment line, or the
+    same line without its comment delimiters (the stderr mirror,
+    ``extraction-summary: ...``). A trailing newline is ignored.
+
+    Args:
+        line: The summary line to parse.
+
+    Returns:
+        Tuple of (pages_with_warnings, warning_counts), equal to the arguments
+        the line was formatted from.
+
+    Raises:
+        ValueError: If ``line`` is not exactly one well-formed summary line.
+    """
+    text = line.rstrip("\r\n")
+    if text.startswith(_SUMMARY_LINE_PREFIX):
+        if not text.endswith(" -->"):
+            raise ValueError(f"Malformed extraction summary: {line!r}")
+        body = text[len(_SUMMARY_LINE_PREFIX) : -len(" -->")]
+    elif text.startswith(_SUMMARY_MIRROR_PREFIX):
+        body = text[len(_SUMMARY_MIRROR_PREFIX) :]
+    else:
+        raise ValueError(f"Not an extraction summary line: {line!r}")
+    match = _SUMMARY_BODY_RE.fullmatch(body)
+    if match is None:
+        raise ValueError(f"Malformed extraction summary: {line!r}")
+    pages = [int(part) for part in (match["pages"] or "").split(", ") if part]
+    counts: dict[str, int] = {}
+    for part in (match["counts"] or "").split(", "):
+        if part:
+            key, _, value = part.partition(":")
+            counts[key] = int(value)
+    return pages, counts
 
 
 def strip_extraction_summary(text: str) -> str:
@@ -303,5 +347,6 @@ __all__ = [
     "has_type3_font_warning",
     "has_unmapped_glyph_warning",
     "neutralise_marker_lookalikes",
+    "parse_extraction_summary",
     "summarize_page_warnings",
 ]
