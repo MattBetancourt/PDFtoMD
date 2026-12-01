@@ -133,18 +133,18 @@ PDFtoMD is distributed through [GitHub Releases](https://github.com/MattBetancou
 For the CLI, install [uv](https://docs.astral.sh/uv/getting-started/installation/) and run:
 
 ```sh
-uv tool install --python 3.12 https://github.com/MattBetancourt/PDFtoMD/releases/download/v0.3.51/pdftomd-0.3.51-py3-none-any.whl
+uv tool install --python 3.12 https://github.com/MattBetancourt/PDFtoMD/releases/download/v0.4.0/pdftomd-0.4.0-py3-none-any.whl
 pdftomd --help
 ```
 
 If `pdftomd` is not on your PATH, run `uv tool update-shell` and restart your shell. To use the Python library, download the wheel from the target release and install it in your Python environment:
 
 ```sh
-pip install ./pdftomd-0.3.51-py3-none-any.whl
+pip install ./pdftomd-0.4.0-py3-none-any.whl
 
 # Optional local OCR backends
-pip install "./pdftomd-0.3.51-py3-none-any.whl[ocr-tesseract]"
-pip install "./pdftomd-0.3.51-py3-none-any.whl[ocr-rapid]"
+pip install "./pdftomd-0.4.0-py3-none-any.whl[ocr-tesseract]"
+pip install "./pdftomd-0.4.0-py3-none-any.whl[ocr-rapid]"
 ```
 
 <details>
