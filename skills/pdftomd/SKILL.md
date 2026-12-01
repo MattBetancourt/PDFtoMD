@@ -1,7 +1,8 @@
 ---
 name: pdftomd
-description: Convert local PDFs to layout-aware Markdown or extract PDF tables with PDFtoMD. Use for page-range extraction, local OCR of scanned PDFs, or batch conversion when the installed CLI supports it.
-compatibility: Requires shell access, Python 3.12 or newer, and PDFtoMD installed in the agent's environment. OCR requires an optional local backend.
+description: Convert local PDFs to layout-aware Markdown or export detected tables to CSV with PDFtoMD. Use for page-range extraction, preflight analysis and local OCR of scanned PDFs, or batch conversion when the installed CLI supports it.
+license: AGPL-3.0-or-later
+compatibility: Requires shell access and Python 3.12+ with PDFtoMD installed or installable via `pdftomd` or `python -m pdftomd`. OCR needs a local Tesseract or RapidOCR backend. Needs filesystem write access for `-o`, `--output-dir`, and `--render-pages`.
 ---
 
 # PDFtoMD
