@@ -25,11 +25,11 @@ Full 200-document [OpenDataLoader benchmark](https://github.com/opendataloader-p
 | Extractor | Overall | NID | NID-S | TEDS | TEDS-S | MHS | MHS-S |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | **PDFtoMD 0.3.51** | **0.902** | **0.926** | **0.928** | 0.845 | 0.861 | **0.850** | **0.913** |
-| Docling 2.141.0 | 0.891 | 0.905 | 0.856 | **0.925** | **0.944** | 0.830 | 0.905 |
-| Liteparse 2.16.0 | 0.886 | 0.917 | 0.922 | 0.818 | 0.844 | 0.821 | 0.891 |
-| OpenDataLoader hybrid 2.5.14 | 0.877 | 0.915 | 0.904 | 0.676 | 0.911 | 0.822 | 0.888 |
-| pdf-inspector 1.25.2 | 0.870 | 0.911 | 0.901 | 0.800 | 0.842 | 0.777 | 0.859 |
-| OpenDataLoader plain 2.5.14 | 0.842 | 0.912 | 0.916 | 0.483 | 0.506 | 0.757 | 0.837 |
+| Docling 2.155.0 | 0.892 | 0.906 | 0.859 | **0.925** | **0.944** | 0.830 | 0.905 |
+| Liteparse 2.21.5 | 0.891 | 0.918 | 0.922 | 0.823 | 0.841 | 0.838 | 0.901 |
+| OpenDataLoader hybrid 2.5.24 | 0.880 | 0.920 | 0.910 | 0.676 | 0.911 | 0.823 | 0.888 |
+| pdf-inspector 1.27.0 | 0.870 | 0.911 | 0.901 | 0.800 | 0.842 | 0.777 | 0.859 |
+| OpenDataLoader plain 2.5.24 | 0.843 | 0.913 | 0.917 | 0.483 | 0.506 | 0.757 | 0.837 |
 
 <details>
 <summary>Benchmark pins, metric definitions, and peer settings</summary>
@@ -38,7 +38,7 @@ Full 200-document [OpenDataLoader benchmark](https://github.com/opendataloader-p
 - **PDFtoMD 0.3.51 configuration:** `ocr_fallback=False`, `cache_dir=None`, `page_breaks=False`, `workers=1` on PyMuPDF 2.2. Peer rows use pinned releases from a frozen peer comparison under their recorded extraction settings (including model and OCR differences where enabled), comparing as-run output quality rather than isolating a single mechanism.
 - **Metrics (0 to 1, higher is better):** **Overall** is the per-document mean of available NID, TEDS, and MHS scores averaged across all 200 documents (not the mean of the three column means). **NID** measures normalized text sequence similarity across the full Markdown output; **NID-S** measures the same text comparison after removing tables. **TEDS** measures table structure and cell text similarity; **TEDS-S** measures table structure without cell text. **MHS** measures heading and content grouping similarity, and **MHS-S** measures that grouping structure without text; the evaluator treats all heading levels (`#`, `##`, etc.) as equivalent.
 - **Partial and separate peer runs (not ranked above):** **Marker 2.0.0** was evaluated only on a 68-document hard subset (42 TEDS, 36 MHS) and cannot be ranked against full-corpus rows. **PyMuPDF4LLM 2.1** was evaluated separately in a pairwise 200-document comparison against an earlier baseline on the same corpus and evaluator and was not rerun on 0.3.51.
-- **Peer settings:** Docling (`DocumentConverter().convert(...).document.export_to_markdown()`, native text plus conditional OCR) and OpenDataLoader hybrid (`hybrid='docling-fast'` with Docling 2.141.0 CPU backend, 97/200 routed) ran on CPU with layout and table models. Liteparse (`ocr` off, `extract_links` false), pdf-inspector, and OpenDataLoader plain (`table_method='cluster'`) ran rule-based extraction without models.
+- **Peer settings:** Docling (`DocumentConverter().convert(...).document.export_to_markdown()`, native text plus conditional OCR) and OpenDataLoader hybrid (`hybrid='docling-fast'` with Docling 2.155.0 CPU backend, 97/200 routed) ran on CPU with layout and table models. Liteparse (`ocr` off, `extract_links` false), pdf-inspector, and OpenDataLoader plain (`table_method='cluster'`) ran rule-based extraction without models.
 
 </details>
 
@@ -51,10 +51,10 @@ Full 200-document [OpenDataLoader benchmark](https://github.com/opendataloader-p
 | High-throughput text and tables without heading reflow | Fast mode (`--fast`) |
 | Heavy borderless/multi-span tables or degraded scans | Consider neural layout models such as Docling |
 
-- **Where PDFtoMD works well:** Leads all full-corpus peers on **Overall (0.902)**, **NID (0.926)**, **NID-S (0.928)**, **MHS (0.850)**, and **MHS-S (0.913)** using CPU geometry alone. Preserving native HTTP(S) links as `[label](url)` carries a small measured NID cost because the evaluator counts link syntax as text difference—a trade-off accepted for link fidelity.
-- **Where peers lead:** **Docling 2.141.0** leads on **TEDS (0.925 vs. 0.845)** and **TEDS-S (0.944 vs. 0.861)**, and **OpenDataLoader hybrid 2.5.14** leads on **TEDS-S (0.911 vs. 0.861)**; neural table-structure models outperform rule-based grids on borderless, multi-span, and tight-gutter layouts. Region-level OCR and semantic heading models also outperform whole-page OCR fallback and font-tier heuristics on scanned pages and unstyled headings.
+- **Where PDFtoMD works well:** Leads all full-corpus peers on **Overall (0.902)**, **NID (0.926)**, **NID-S (0.928)**, **MHS (0.850)**, and **MHS-S (0.913)** using CPU geometry alone — ahead of Docling (0.892) with zero model dependencies: no weights, no GPU. Preserving native HTTP(S) links as `[label](url)` carries a small measured NID cost because the evaluator counts link syntax as text difference—a trade-off accepted for link fidelity.
+- **Where peers lead:** **Docling 2.155.0** leads on **TEDS (0.925 vs. 0.845)** and **TEDS-S (0.944 vs. 0.861)**, and **OpenDataLoader hybrid 2.5.24** leads on **TEDS-S (0.911 vs. 0.861)**; neural table-structure models outperform rule-based grids on borderless, multi-span, and tight-gutter layouts. Region-level OCR and semantic heading models also outperform whole-page OCR fallback and font-tier heuristics on scanned pages and unstyled headings.
 
-A separate benchmark reproduction repository with pinned dependencies and evaluation scripts (without redistributing third-party corpus PDFs) is planned after the first release.
+Rerun every score above from pinned versions with the [benchmark reproduction repository](https://github.com/MattBetancourt/pdftomd-benchmark-repro) (pinned dependencies and evaluation scripts, without redistributing third-party corpus PDFs).
 
 ## Architecture
 
