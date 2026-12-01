@@ -2,7 +2,7 @@
 
 User-facing changes and release history for PDFtoMD.
 
-## Unreleased
+## 0.4.0 - 2026-12-01
 
 - Update runtime dependencies: `Pillow` (`12.2.0` -> `13.0.0`) and `pypdf`
   (`6.12.1` -> `6.21.4`).
