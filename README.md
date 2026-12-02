@@ -1,3 +1,8 @@
+> [!WARNING]
+> **Moved to [`MattBetancourt/pypdftomd`](https://github.com/MattBetancourt/pypdftomd).**
+> This repository is archived and read-only. Active development, new releases, and PyPI packaging (`pypdftomd`) continue at [https://github.com/MattBetancourt/pypdftomd](https://github.com/MattBetancourt/pypdftomd).
+> The `v0.3.51` release assets remain archived here for [`pdftomd-benchmark-repro`](https://github.com/MattBetancourt/pdftomd-benchmark-repro) reproducibility.
+
 # PDFtoMD
 
 Local-first Python library and CLI for converting PDFs into layout-aware Markdown.
